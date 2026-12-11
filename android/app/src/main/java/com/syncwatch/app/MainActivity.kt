@@ -7,7 +7,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -153,6 +152,12 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     private var isPlayerVisible = false
     private var isDrawerOpen = false
     private var membersExpanded = false
+
+    /**
+     * v1.0：是否平板。**全 Activity 唯一缓存**，只在 onCreate 与 onConfigurationChanged 里更新，
+     * 其它地方一律读这个字段（不重复读 configuration，避免同一帧里算出两个值）。
+     */
+    private var isTablet = false
     private var heartbeatStarted = false
     private var debugAutoplay = false
     private var members: List<MemberInfo> = emptyList()
@@ -279,6 +284,11 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // ★ 方向必须在 setContentView 之前下发，否则冷启动会先按默认竖屏量一次布局再转横屏，
+        //   平板用户会看到"先竖后横"的闪变（P0-A1 判据①）。
+        //   此刻 resources.configuration 已经可读，判定是安全的。
+        isTablet = TabletUi.isTablet(this)
+        TabletUi.applyOrientation(this, isTablet, false)
         setContentView(R.layout.activity_main)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = getColor(R.color.bg_page)
@@ -1217,11 +1227,8 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         isDrawerOpen = false
         playerControl.setPanelOpen(false)
         playerControl.setFullscreen(fullscreen)
-        requestedOrientation = if (fullscreen) {
-            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        }
+        // v1.0：方向统一走 TabletUi（平板恒 SENSOR_LANDSCAPE，手机保持 v0.6.2 的横/竖切换）
+        TabletUi.applyOrientation(this, isTablet, fullscreen)
         applySystemBars(fullscreen)
         if (!fullscreen) playerControl.setSafeInsets(0, 0, 0, 0)
         ViewCompat.requestApplyInsets(videoStage)
@@ -1653,7 +1660,9 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         noticePill.visibility = View.GONE
 
         if (restoreOrientation) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            // v1.0：离房回首页的方向也走 TabletUi —— 平板退出播放页必须仍是横屏，
+            // v0.6.2 这里写死 PORTRAIT，是"平板离房就竖过来"的真 bug。
+            TabletUi.applyOrientation(this, isTablet, false)
         }
         applySystemBars(false)
         if (brightnessCaptured) {
@@ -1832,6 +1841,11 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        // v1.0：折叠屏展开/合上、系统分屏、外接显示器都会走到这里（configChanges 已补
+        // smallestScreenSize|screenLayout，所以 Activity 不重建、播放器与语音连接都保留）。
+        // 顺序很重要：先重算 isTablet，再一次性下发方向，最后按新尺寸重排页面。
+        isTablet = TabletUi.isTablet(this)
+        TabletUi.applyOrientation(this, isTablet, isFullscreen)
         updateHomeCardWidth()
         if (isPlayerVisible) {
             playerScreen.post { applyPlayerLayout() }
