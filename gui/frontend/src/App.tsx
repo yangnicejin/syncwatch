@@ -793,6 +793,29 @@ export default function App() {
               ))}
             </div>
 
+            {/* 语音：§5.4 第 8/9 位（倍速之后、影片音量之前）；不可用时整段不渲染，不留空槽 */}
+            {vis.mic && (
+              <button
+                className={`icon-btn voice-btn ${voice.micOn ? 'on' : ''} ${voice.state === 'connecting' ? 'pulse' : ''}`}
+                data-voice="mic"
+                title={!voice.micAvailable ? '当前环境无法使用麦克风，仅可听' : voice.micOn ? '关闭麦克风' : '打开麦克风'}
+                aria-label={voice.micOn ? '关闭麦克风' : '打开麦克风'}
+                disabled={!voice.micAvailable}
+                onClick={() => { void voice.toggleMic() }}>
+                {voice.micOn ? <IconMic size={18} /> : <IconMicOff size={18} />}
+              </button>
+            )}
+            {vis.mute && (
+              <button
+                className={`icon-btn voice-btn ${voice.remoteMuted ? 'on danger' : ''}`}
+                data-voice="mute"
+                title={voice.remoteMuted ? '恢复对方语音' : '静音对方语音'}
+                aria-label={voice.remoteMuted ? '恢复对方语音' : '静音对方语音'}
+                onClick={() => voice.toggleRemoteMuted()}>
+                <IconSpeakerSlash size={18} />
+              </button>
+            )}
+
             <div className="vol">
               <button className="icon-btn" title="静音 (M)" onClick={() => nudgeVolume(volume > 0 ? -volume : 100)}>
                 {volume > 0 ? <IconVolume size={18} /> : <IconMute size={18} />}

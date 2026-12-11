@@ -13,6 +13,10 @@ const base = (size = 20) => ({
   strokeLinejoin: 'round' as const,
 })
 
+// 语音图标单独用 1.6 的线宽（T04 规格），形状语言与上面保持一致：
+// 只有 stroke、圆角端点、24 视口，尺寸仍由调用方给 18/20。
+const baseThin = (size = 18) => ({ ...base(size), strokeWidth: 1.6 })
+
 export const IconPlay = ({ size, className }: P) => (
   <svg {...base(size)} className={className}><path d="M8 5.5v13l11-6.5-11-6.5z" fill="currentColor" stroke="none" /></svg>
 )
@@ -115,4 +119,33 @@ export const IconAlert = ({ size, className }: P) => (
 
 export const IconCheck = ({ size, className }: P) => (
   <svg {...base(size)} className={className}><path d="M5 12.5l4.5 4.5L19 7" /></svg>
+)
+
+/* ---------- v1.0 语音（T04）：线宽 1.6，18/20 尺寸 ---------- */
+
+/** 麦克风（开麦态）。 */
+export const IconMic = ({ size, className }: P) => (
+  <svg {...baseThin(size)} className={className}>
+    <rect x="9" y="3" width="6" height="11" rx="3" />
+    <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0" />
+    <path d="M12 18v3M8.5 21h7" />
+  </svg>
+)
+
+/** 麦克风（关麦态）：麦克风 + 斜杠。 */
+export const IconMicOff = ({ size, className }: P) => (
+  <svg {...baseThin(size)} className={className}>
+    <path d="M9 6a3 3 0 0 1 6 0v4M9 10.5V11a3 3 0 0 0 4.6 2.5" />
+    <path d="M5.5 11.5a6.5 6.5 0 0 0 10 5.5M12 18v3M8.5 21h7" />
+    <path d="M4 4l16 16" />
+  </svg>
+)
+
+/** 静音对方：喇叭 + 静音叉（与 IconMute 同源，但要表达"对方"这一层，故留独立名字）。 */
+export const IconSpeakerSlash = ({ size, className }: P) => (
+  <svg {...baseThin(size)} className={className}>
+    <path d="M4 9.5h3.5L12 6v12l-4.5-3.5H4z" />
+    <path d="M16 9.5l4 5M20 9.5l-4 5" />
+    <path d="M3 3l18 18" />
+  </svg>
 )
