@@ -749,6 +749,32 @@ export default function App() {
             </div>
             {otherDur && <div className="members-tip">有成员片源时长不一致，可能越看越歪</div>}
 
+            {/* 语音区：§5.4 成员面板「列表 → 语音 → 服务器」；不可用时整段不占位 */}
+            {vis.gain && (
+              <div className="voice-gain" data-voice="gain">
+                <div className="voice-gain-head">
+                  <span>对方语音音量 {voice.gainPct}%</span>
+                  {voice.remoteMuted && <span className="voice-gain-muted">已静音</span>}
+                </div>
+                <input
+                  className="voice-gain-slider"
+                  type="range"
+                  min={0}
+                  max={200}
+                  step={10}
+                  value={voice.gainPct}
+                  onChange={(e) => voice.setGainPct(Number(e.currentTarget.value))}
+                  aria-label="对方语音音量"
+                />
+                <div className="voice-gain-hint">只改本机播放音量，不改变对方麦克风</div>
+              </div>
+            )}
+            {vis.notice && (
+              <div className="voice-notice" data-voice="notice">
+                <IconAlert size={13} /> 当前环境无法使用麦克风，仅可听
+              </div>
+            )}
+
             <div className="members-foot">
               <span className="dim small">服务器</span>
               <span className={`mono small ${isLoopback(server) ? 'warn-text' : ''}`}>{server || '未配置'}</span>
