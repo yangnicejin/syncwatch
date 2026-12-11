@@ -1380,6 +1380,8 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         ViewCompat.requestApplyInsets(videoStage)
         playerInfoPanel.visibility = if (fullscreen) View.GONE else View.VISIBLE
         playerControl.revealControls()
+        // 全屏进出会改变 info 面板可见性，成员区可见性随之收敛（平板全屏时成员区随右栏一起 GONE）
+        applyTabletChrome()
         playerScreen.post { applyPlayerLayout() }
     }
 
