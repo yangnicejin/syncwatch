@@ -1452,7 +1452,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
                 infoParams.leftMargin = stageWidth
                 infoParams.topMargin = 0
                 // 右栏内层容器的左右内边距按 §5.2 收到 16dp（原 18dp 在平板上偏宽）
-                (playerInfoPanel.getChildAt(0) as? View)?.setPadding(dp(16), dp(16), dp(16), dp(20))
+                playerInfoPanel.getChildAt(0)?.setPadding(dp(16), dp(16), dp(16), dp(20))
             } else {
                 val videoHeight = min((width * 9f / 16f).roundToInt(), (height * 0.58f).roundToInt())
                 stageParams.width = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
