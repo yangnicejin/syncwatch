@@ -202,6 +202,64 @@ async function measureElementVolumeClamp(): Promise<void> {
   }
 }
 
+/**
+ * T00 第 1/2 项的自动探针：进页面就跑，不需要任何点击，结论压成**一行**固定格式，
+ * 由 LogMsg 落到 %TEMP%\syncwatch-gui.log，构建后直接读日志即可。
+ *
+ * [spike] secure=<bool> mediaDevices=<bool> gum=<ok|NotAllowedError|NotFoundError|timeout|other:xxx> inputs=<n>
+ */
+async function runT00Probe(): Promise<void> {
+  const secure = window.isSecureContext === true
+  const md: MediaDevices | undefined =
+    typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined
+  const hasMd = typeof md === 'object' && md !== null
+  const hasGum = typeof md?.getUserMedia === 'function'
+
+  let gum = 'other:no-getUserMedia'
+  if (hasGum && md) {
+    // 3 秒超时：WebView2 里权限被挂住（不弹也不拒）时不能干等
+    const attempt = (async () => {
+      const stream = await md.getUserMedia({ audio: true })
+      // 只为取证，立刻释放；不留下一条"看着没在用其实在采集"的轨道
+      const tracks = stream.getAudioTracks()
+      const label = tracks[0]?.label ?? ''
+      const state = tracks[0]?.readyState ?? ''
+      stream.getTracks().forEach((t) => t.stop())
+      return { label, state, count: tracks.length }
+    })()
+    const timeout = new Promise<never>((_, reject) => {
+      window.setTimeout(() => reject(new Error('timeout')), 3000)
+    })
+    try {
+      const info = await Promise.race([attempt, timeout])
+      gum = 'ok'
+      await logLine(`mic detail: tracks=${info.count} label=${info.label} readyState=${info.state}`)
+    } catch (e) {
+      const name = errorName(e)
+      if (name === 'NotAllowedError' || name === 'NotFoundError') {
+        gum = name
+      } else if (errorMessage(e) === 'timeout') {
+        gum = 'timeout'
+      } else {
+        gum = 'other:' + name
+      }
+    }
+  }
+
+  let inputs = -1
+  if (md?.enumerateDevices) {
+    try {
+      const list = await md.enumerateDevices()
+      inputs = list.filter((d) => d.kind === 'audioinput').length
+    } catch (e) {
+      await logLine(`probe: enumerateDevices 失败 name=${errorName(e)}`)
+    }
+  }
+
+  // ★ 这一行是给主理人直接 grep 的固定格式，改动会破坏自动化，别动
+  await logLine(`[spike] secure=${secure} mediaDevices=${hasMd} gum=${gum} inputs=${inputs}`)
+}
+
 async function runCapabilityProbe(): Promise<boolean> {
   const secure = window.isSecureContext
   const md = navigator.mediaDevices as MediaDevices | undefined
@@ -318,9 +376,18 @@ async function verifyVoiceSession(syncUrl: string, roomCode: string): Promise<vo
 
 async function runSpike(syncUrl: string, roomCode: string): Promise<void> {
   await logLine('=========== T00 spike start ===========')
+  // ★ 先跑自动探针（不需要任何点击、不需要服务器地址），结论是一行固定格式
+  await runT00Probe()
+
   const usable = await runCapabilityProbe()
   await measureElementVolumeClamp()
   await measureGainScaling()
+
+  if (syncUrl === '') {
+    await logLine('spike: 未提供同步信令地址，跳过 LiveKit 部分（探针结论已写入）')
+    await logLine('=========== T00 spike end ===========')
+    return
+  }
 
   const micStream = usable ? await probeMic() : null
 
@@ -505,11 +572,11 @@ export default function Spike() {
     [],
   )
 
-  // 自动跑一次：地址已在 localStorage / 构建期注入时无需人工输入
+  // 自动跑一次：探针不需要输入；地址已在 localStorage / 构建期注入时再顺带跑 LiveKit 部分
   useEffect(() => {
     if (started.current) return
     started.current = true
-    if (syncUrl.trim() !== '') run(syncUrl.trim(), room.trim())
+    run(syncUrl.trim(), room.trim())
   }, [run, syncUrl, room])
 
   return (
