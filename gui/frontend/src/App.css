@@ -630,7 +630,13 @@ input, button, textarea { font-family: inherit; }
 }
 .settings-row-main { display: flex; flex-direction: column; gap: 2px; flex: 1; }
 .settings-row-title { font-size: 13px; color: var(--text-primary); }
-
+/* 下拉：与 .input 同源，只是窄一点，免得把说明文字挤成两行 */
+.settings-row .select {
+  width: 180px;
+  height: 34px;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
 
 /* 开关：纯 CSS，无第三方库；禁用态只降透明度 */
 .switch { position: relative; display: inline-flex; width: 40px; height: 22px; flex: 0 0 auto; cursor: pointer; }

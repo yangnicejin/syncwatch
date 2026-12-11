@@ -33,6 +33,8 @@ import {
 } from './Icons'
 import { useVoice } from './useVoice'
 import { useDucking } from './useDucking'
+import { listDevices, onDeviceChange, pickFallback, DEFAULT_DEVICE_ID } from './voice-devices'
+import type { VoiceDeviceLists } from './voice-devices'
 
 type Page = 'home' | 'create' | 'join' | 'player'
 type Panel = null | 'members' | 'settings' | 'logs'
@@ -40,6 +42,12 @@ type Panel = null | 'members' | 'settings' | 'logs'
 type Member = { name: string; state: string; file?: string; duration?: number; online: boolean }
 type Video = { path: string; name: string; size: number }
 type Notice = { id: number; text: string; kind: 'info' | 'warn' | 'error' }
+
+// 设备列表的初始值：只有「系统默认」一项，enumerateDevices 回来后再填
+const EMPTY_DEVICE_LISTS: VoiceDeviceLists = {
+  mics: [{ deviceId: DEFAULT_DEVICE_ID, label: '系统默认' }],
+  speakers: [{ deviceId: DEFAULT_DEVICE_ID, label: '系统默认' }],
+}
 
 const fmtTime = (s: number) => {
   if (!isFinite(s) || s < 0) s = 0
@@ -160,6 +168,101 @@ export default function App() {
     apply: (v: number) => { SetVolume(v).catch(() => undefined) },
   })
 
+  /* ---------- T07：语音设备（枚举 / 热插拔回退 / 重试麦克风） ---------- */
+
+  const [micDeviceId, setMicDeviceId] = useState('')
+  const [speakerDeviceId, setSpeakerDeviceId] = useState('')
+  const [deviceLists, setDeviceLists] = useState<VoiceDeviceLists>(EMPTY_DEVICE_LISTS)
+  const micDeviceRef = useRef('')
+  const speakerDeviceRef = useRef('')
+
+  /** 语音相关字段的持久化：一律 GetConfig() 合并后 SaveConfig，绝不用局部对象覆盖 server/name/lastVideo */
+  const saveVoiceConfig = useCallback(async (patch: Record<string, unknown>) => {
+    try {
+      const c: any = await GetConfig()
+      await SaveConfig({
+        server: c?.server ?? '',
+        name: c?.name ?? '',
+        lastVideo: c?.lastVideo ?? '',
+        ...patch,
+      } as any)
+    } catch (e: any) {
+      LogMsg('[voice] 保存语音配置失败: ' + String(e))
+    }
+  }, [])
+
+  // 启动：读已保存的设备选择 + 列一次设备
+  useEffect(() => {
+    GetConfig().then((c: any) => {
+      if (typeof c?.micDeviceId === 'string') {
+        micDeviceRef.current = c.micDeviceId
+        setMicDeviceId(c.micDeviceId)
+      }
+      if (typeof c?.speakerDeviceId === 'string') {
+        speakerDeviceRef.current = c.speakerDeviceId
+        setSpeakerDeviceId(c.speakerDeviceId)
+      }
+    }).catch(() => undefined)
+
+    let alive = true
+    const refresh = async (notify: boolean) => {
+      const lists = await listDevices()
+      if (!alive) return
+      setDeviceLists(lists)
+
+      const nextMic = pickFallback(micDeviceRef.current, lists.mics)
+      if (nextMic !== micDeviceRef.current) {
+        LogMsg(`[voice] device fallback mic ${micDeviceRef.current || 'default'}→default`)
+        micDeviceRef.current = nextMic
+        setMicDeviceId(nextMic)
+        void saveVoiceConfig({ micDeviceId: nextMic })
+        void voice.session()?.setMicDevice(nextMic)
+        if (notify) toast('麦克风已断开，已切回系统默认', 'warn')
+      }
+
+      const nextSpeaker = pickFallback(speakerDeviceRef.current, lists.speakers)
+      if (nextSpeaker !== speakerDeviceRef.current) {
+        LogMsg(`[voice] device fallback speaker ${speakerDeviceRef.current || 'default'}→default`)
+        speakerDeviceRef.current = nextSpeaker
+        setSpeakerDeviceId(nextSpeaker)
+        void saveVoiceConfig({ speakerDeviceId: nextSpeaker })
+        void voice.session()?.setSpeakerDevice(nextSpeaker)
+        if (notify) toast('扬声器已断开，已切回系统默认', 'warn')
+      }
+    }
+    void refresh(false) // 启动时只回退不提示（避免开机弹提示，§3.6）
+    const off = onDeviceChange(() => { void refresh(true) })
+    return () => {
+      alive = false
+      off()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saveVoiceConfig, toast])
+
+  const chooseMic = async (deviceId: string) => {
+    micDeviceRef.current = deviceId
+    setMicDeviceId(deviceId)
+    await saveVoiceConfig({ micDeviceId: deviceId })
+    await voice.session()?.setMicDevice(deviceId)
+  }
+
+  const chooseSpeaker = async (deviceId: string) => {
+    speakerDeviceRef.current = deviceId
+    setSpeakerDeviceId(deviceId)
+    await saveVoiceConfig({ speakerDeviceId: deviceId })
+    await voice.session()?.setSpeakerDevice(deviceId)
+  }
+
+  /** Q5：重试麦克风 —— 成功后按钮消失、控制条麦克风恢复可点、清掉"仅可听" */
+  const retryMic = async () => {
+    const ok = await voice.retryMic()
+    LogMsg(`[voice] retry mic ok=${ok}`)
+    if (ok) {
+      // 设备列表也会随授权变化（label 从空变成真名），重列一次
+      setDeviceLists(await listDevices())
+    }
+  }
+
   /** 设置面板「语音」分区：T06 的 ducking 开关 + T07 的设备下拉 / 重试麦克风 */
   const voiceSettingsBody = (
     <>
@@ -178,6 +281,55 @@ export default function App() {
         </label>
       </div>
 
+      {voice.caps.mic && (
+        <label className="settings-row">
+          <span className="settings-row-main">
+            <span className="settings-row-title">麦克风</span>
+            <span className="dim small">切换后立即重采，无需离房</span>
+          </span>
+          <select
+            className="input select"
+            data-voice="mic-device"
+            value={micDeviceId}
+            onChange={(e) => { void chooseMic(e.currentTarget.value) }}>
+            {deviceLists.mics.map((d) => (
+              <option key={d.deviceId || 'default-mic'} value={d.deviceId}>{d.label}</option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      {/* Q2：setSinkId 不存在时**整行不渲染**（隐藏而非置灰） */}
+      {voice.caps.speakerSelect && (
+        <label className="settings-row">
+          <span className="settings-row-main">
+            <span className="settings-row-title">扬声器</span>
+            <span className="dim small">对方语音从这里放</span>
+          </span>
+          <select
+            className="input select"
+            data-voice="speaker-device"
+            value={speakerDeviceId}
+            onChange={(e) => { void chooseSpeaker(e.currentTarget.value) }}>
+            {deviceLists.speakers.map((d) => (
+              <option key={d.deviceId || 'default-speaker'} value={d.deviceId}>{d.label}</option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      {/* 降级说明 + Q5 重试麦克风：只在语音可用（有房间）且麦克风不可用时出现 */}
+      {voice.caps.mic && !voice.micAvailable && (
+        <div className="settings-row">
+          <div className="settings-row-main">
+            <span className="settings-row-title">当前环境无法使用麦克风，仅可听</span>
+            <span className="dim small">对方语音照常播放；插上麦克风后点右侧重试</span>
+          </div>
+          <button className="btn sm" data-voice="retry-mic" onClick={() => { void retryMic() }}>
+            重试麦克风
+          </button>
+        </div>
+      )}
     </>
   )
 
