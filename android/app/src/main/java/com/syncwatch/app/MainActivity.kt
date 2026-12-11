@@ -171,6 +171,10 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
      * 其它地方一律读这个字段（不重复读 configuration，避免同一帧里算出两个值）。
      */
     private var isTablet = false
+
+    /** applyPlayerLayout 的幂等标记：宽高未变就不重设 LayoutParams（防 layout 循环） */
+    private var lastPlayerLayoutW = 0
+    private var lastPlayerLayoutH = 0
     private var heartbeatStarted = false
     private var debugAutoplay = false
     private var members: List<MemberInfo> = emptyList()
@@ -324,6 +328,14 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         gestureController = PlayerGestureController(this, gestureLayer, this)
         playerControl.listener = this
         playerControl.setSpeed(1f)
+        playerControl.setTabletMode(isTablet)
+        // 旋转/折叠后 playerScreen 的尺寸变化不一定伴随 onConfigurationChanged（分屏拖动等），
+        // 这里按宽或高真的变了补一次重排；applyPlayerLayout 内部已幂等。
+        playerScreen.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (isPlayerVisible && (r - l != or - ol || b - t != ob - ot)) {
+                applyPlayerLayout()
+            }
+        }
         ViewCompat.setOnApplyWindowInsetsListener(videoStage) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
@@ -1361,6 +1373,8 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         playerControl.setFullscreen(fullscreen)
         // v1.0：方向统一走 TabletUi（平板恒 SENSOR_LANDSCAPE，手机保持 v0.6.2 的横/竖切换）
         TabletUi.applyOrientation(this, isTablet, fullscreen)
+        lastPlayerLayoutW = 0 // 全屏进出尺寸会变（或同尺寸但要重排），清掉幂等标记
+        lastPlayerLayoutH = 0
         applySystemBars(fullscreen)
         if (!fullscreen) playerControl.setSafeInsets(0, 0, 0, 0)
         ViewCompat.requestApplyInsets(videoStage)
@@ -1403,6 +1417,11 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
             playerScreen.post { applyPlayerLayout() }
             return
         }
+        // 幂等保护：旋转/折叠后 onConfigurationChanged 与 layout listener 可能都来一次，
+        // 尺寸没变就不再重设 LayoutParams（否则 requestLayout → onLayoutChange → 再 requestLayout 会打转）。
+        if (width == lastPlayerLayoutW && height == lastPlayerLayoutH) return
+        lastPlayerLayoutW = width
+        lastPlayerLayoutH = height
 
         val stageParams = videoStage.layoutParams as android.widget.FrameLayout.LayoutParams
         val infoParams = playerInfoPanel.layoutParams as android.widget.FrameLayout.LayoutParams
@@ -1415,10 +1434,13 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
             playerInfoPanel.visibility = View.GONE
         } else {
             playerInfoPanel.visibility = View.VISIBLE
-            val isTablet = resources.configuration.screenWidthDp >= 600
             if (isTablet) {
-                val side = min(dp(360), max(dp(300), (width * 0.36f).roundToInt()))
-                val stageWidth = (width - side).coerceAtLeast(dp(320))
+                // 平板：右栏固定 340dp（P0-A3）；窄机身（600–700dp）时退回 300dp，保证视频区 ≥320dp
+                var side = resources.getDimensionPixelSize(R.dimen.player_side_width)
+                if (width - side < dp(TabletUi.VIDEO_STAGE_MIN_WIDTH_DP)) {
+                    side = dp(TabletUi.VIDEO_STAGE_NARROW_SIDE_DP)
+                }
+                val stageWidth = (width - side).coerceAtLeast(dp(240))
                 stageParams.width = stageWidth
                 stageParams.height = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
                 stageParams.leftMargin = 0
@@ -1427,6 +1449,8 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
                 infoParams.height = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
                 infoParams.leftMargin = stageWidth
                 infoParams.topMargin = 0
+                // 右栏内层容器的左右内边距按 §5.2 收到 16dp（原 18dp 在平板上偏宽）
+                (playerInfoPanel.getChildAt(0) as? View)?.setPadding(dp(16), dp(16), dp(16), dp(20))
             } else {
                 val videoHeight = min((width * 9f / 16f).roundToInt(), (height * 0.58f).roundToInt())
                 stageParams.width = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
@@ -1461,6 +1485,8 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     }
 
     private fun openMembersDrawer() {
+        // 平板永远没有成员按钮与抽屉（P0-A4）：右栏里成员常列，抽屉是手机的全屏专属
+        if (isTablet) return
         if (!isPlayerVisible || isDrawerOpen) return
         isDrawerOpen = true
         playerControl.setPanelOpen(true)
@@ -1487,12 +1513,34 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     }
 
     private fun toggleMembersExpanded() {
+        if (isTablet) return // 平板成员列表常展开，见 applyTabletChrome()
         membersExpanded = !membersExpanded
         panelMembersList.visibility = if (membersExpanded) View.VISIBLE else View.GONE
         membersChevron.animate()
             .rotation(if (membersExpanded) 180f else 0f)
             .setDuration(150L)
             .start()
+    }
+
+    /**
+     * 平板播放页的成员区**唯一写入口**（P0-A4）：成员列表常展开、摘要行不可点、chevron 隐藏。
+     * 由 setFullscreen()、renderMembers() 之后、onConfigurationChanged() 调用；
+     * 其它地方（openMembersDrawer/toggleMembersExpanded）只做早退，不写这些可见性。
+     */
+    private fun applyTabletChrome() {
+        if (isTablet) {
+            membersExpanded = true
+            panelMembersList.visibility = View.VISIBLE
+            membersChevron.visibility = View.GONE
+            membersSummaryRow.isClickable = false
+            membersSummaryRow.isFocusable = false
+        } else {
+            membersChevron.visibility = View.VISIBLE
+            membersSummaryRow.isClickable = true
+            membersSummaryRow.isFocusable = true
+            panelMembersList.visibility = if (membersExpanded) View.VISIBLE else View.GONE
+            membersChevron.rotation = if (membersExpanded) 180f else 0f
+        }
     }
 
     // ======================== 成员与房间信息 ========================
@@ -1526,6 +1574,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         } else {
             fileWarningText.visibility = View.GONE
         }
+        applyTabletChrome()
     }
 
     private fun buildMemberRow(member: MemberInfo): View {
@@ -1979,8 +2028,12 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         isTablet = TabletUi.isTablet(this)
         TabletUi.applyOrientation(this, isTablet, isFullscreen)
         applyHomeLayout()
+        playerControl.setTabletMode(isTablet)
+        applyTabletChrome()
         updateHomeCardWidth()
         if (isPlayerVisible) {
+            lastPlayerLayoutW = 0
+            lastPlayerLayoutH = 0
             playerScreen.post { applyPlayerLayout() }
             applySystemBars(isFullscreen)
         }

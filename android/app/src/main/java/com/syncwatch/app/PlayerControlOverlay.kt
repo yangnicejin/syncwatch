@@ -90,6 +90,8 @@ class PlayerControlOverlay @JvmOverloads constructor(
     private var isPanelOpen = false
     private var resumeChoiceVisible = false
     private var speed = 1.0f
+    /** v1.0：平板态。成员按钮只在"手机 + 全屏"出现（平板成员常列在右栏，P0-A4）。 */
+    private var tablet = false
 
     init {
         LayoutInflater.from(context).inflate(R.layout.view_player_controller, this, true)
@@ -296,11 +298,20 @@ class PlayerControlOverlay @JvmOverloads constructor(
         isFullscreen = fullscreen
         roomBadge.visibility = if (fullscreen) VISIBLE else GONE
         btnLock.visibility = if (fullscreen) VISIBLE else GONE
-        btnMembers.visibility = if (fullscreen) VISIBLE else GONE
+        // v1.0：平板没有成员抽屉（成员常列在右栏），所以成员按钮在平板上恒 GONE；
+        // 手机保持 v0.6.2：只有全屏才出现（竖屏靠信息栏里的成员行）。
+        btnMembers.visibility = if (!tablet && fullscreen) VISIBLE else GONE
         btnFullscreen.setImageResource(
             if (fullscreen) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen
         )
         btnFullscreen.contentDescription = if (fullscreen) "退出全屏" else "进入全屏"
+    }
+
+    /** 平板/手机切换（T11）：只重算与平板相关的可见性，其余状态一个字不改。 */
+    fun setTabletMode(isTablet: Boolean) {
+        if (tablet == isTablet) return
+        tablet = isTablet
+        setFullscreen(isFullscreen)
     }
 
     fun isFullscreen(): Boolean = isFullscreen
