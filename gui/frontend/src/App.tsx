@@ -263,8 +263,13 @@ export default function App() {
     }
   }
 
-  /** 设置面板「语音」分区：T06 的 ducking 开关 + T07 的设备下拉 / 重试麦克风 */
-  const voiceSettingsBody = (
+  /**
+   * 设置面板「语音」分区内容（T06 ducking + T07 设备）。
+   * ★ 门控：房间没有语音能力（服务端没配 LiveKit / 未进房）时**整段为 null**，
+   * 分区外壳与 ducking 开关一起消失 —— PRD US-10 AC1 要求「全部不出现，不是置灰」。
+   * 设备下拉本身仍按环境能力判断（分区在播放中可达，见 §5.5 的 T07 裁决）。
+   */
+  const voiceSettingsBody = vis.devices ? (
     <>
       <div className="settings-row">
         <div className="settings-row-main">
@@ -331,7 +336,7 @@ export default function App() {
         </div>
       )}
     </>
-  )
+  ) : null
 
   // 轻量 OSD：调音量 / 快进快退时在画面下方闪一下，不堆通知
   const showOsd = useCallback((text: string) => {
@@ -1219,13 +1224,16 @@ function SettingsPanel(props: {
             <input className="input" value={props.name} onChange={(e) => props.setName(e.target.value)} maxLength={16} />
           </label>
 
-          {/* 语音分区：标题 + 容器（§5.4）；分区始终存在，内部控件由语音可用性决定渲染与否 */}
-          <div className="settings-section" data-voice-settings>
-            <div className="settings-section-head">语音</div>
-            <div className="settings-section-body">
-              {props.voiceBody}
+          {/* 语音分区：**整段门控**（voiceBody 为 null 时连外壳都不渲染）——
+              PRD US-10 AC1：无语音能力时全部不出现，不允许留一个永远不生效的开关 */}
+          {props.voiceBody != null && (
+            <div className="settings-section" data-voice-settings>
+              <div className="settings-section-head">语音</div>
+              <div className="settings-section-body">
+                {props.voiceBody}
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="note">
             <IconLink size={15} />
