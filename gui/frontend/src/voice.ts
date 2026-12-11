@@ -56,6 +56,7 @@ export type VoiceErrorCode =
   | 'mic-denied'
   | 'mic-notfound'
   | 'device-lost'
+  | 'timeout' // T03：connect() 卡在 connecting 超过 5s，由 useVoice 判定（不是 Room 自己给的码）
 
 export interface VoiceCapabilities {
   /** window.isSecureContext && navigator.mediaDevices?.getUserMedia 存在 */

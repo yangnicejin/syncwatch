@@ -27,8 +27,10 @@ import { EventsOn } from '../wailsjs/runtime/runtime'
 import {
   IconAlert, IconArrowRight, IconBack, IconCheck, IconClose, IconCopy,
   IconExitFullscreen, IconFilm, IconFullscreen, IconLink, IconLog,
-  IconMute, IconPause, IconPlay, IconPlus, IconSettings, IconUsers, IconVolume,
+  IconMic, IconMicOff, IconMute, IconPause, IconPlay, IconPlus, IconSettings,
+  IconSpeakerSlash, IconUsers, IconVolume,
 } from './Icons'
+import { useVoice } from './useVoice'
 
 type Page = 'home' | 'create' | 'join' | 'player'
 type Panel = null | 'members' | 'settings' | 'logs'
@@ -131,6 +133,11 @@ export default function App() {
     setNotices((prev) => [...prev.slice(-3), { id, text, kind }])
     window.setTimeout(() => setNotices((prev) => prev.filter((n) => n.id !== id)), 4000)
   }, [])
+
+  // 语音子系统的唯一入口（T03）。所有 UI 分支只读 voice.voiceUiVisible()，
+  // 本文件不再出现 "if (voiceCfg)" 这类散落判断（§7.5）。
+  const voice = useVoice({ active: page === 'player', toast })
+  const vis = voice.voiceUiVisible()
 
   // 轻量 OSD：调音量 / 快进快退时在画面下方闪一下，不堆通知
   const showOsd = useCallback((text: string) => {
@@ -741,6 +748,7 @@ export default function App() {
               ))}
             </div>
             {otherDur && <div className="members-tip">有成员片源时长不一致，可能越看越歪</div>}
+
             <div className="members-foot">
               <span className="dim small">服务器</span>
               <span className={`mono small ${isLoopback(server) ? 'warn-text' : ''}`}>{server || '未配置'}</span>
