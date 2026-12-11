@@ -692,7 +692,14 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return
-      if (panel === 'logs' || panel === 'settings') return
+      // 抽屉打开时只允许 Esc 关抽屉，其它快捷键一律让位（避免"面板里按空格把片子播了"）
+      if (panel === 'logs' || panel === 'settings') {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          setPanel(null)
+        }
+        return
+      }
       if (e.ctrlKey || e.altKey || e.metaKey) return
 
       const big = e.shiftKey ? 30 : 5
@@ -943,6 +950,12 @@ export default function App() {
               <IconUsers size={18} />
               {otherDur && <i className="warn-dot" />}
             </button>
+            {/* 播放中也要能开设置（ducking 开关 / 设备下拉在这里才可达）：
+                只切面板，不暂停、不离房、不断语音 */}
+            <button className="icon-btn" title="设置"
+              onClick={() => setPanel(panel === 'settings' ? null : 'settings')}>
+              <IconSettings size={18} />
+            </button>
             <button className="icon-btn" title={full ? '退出全屏' : '全屏'} onClick={toggleFull}>
               {full ? <IconExitFullscreen size={18} /> : <IconFullscreen size={18} />}
             </button>
@@ -1134,6 +1147,15 @@ export default function App() {
         </div>
       )}
 
+      {panel === 'settings' && (
+        <SettingsPanel
+          server={server} setServer={setServer} name={name} setName={setName}
+          check={serverCheck} onCheck={checkServer} version={version}
+          onClose={() => setPanel(null)}
+          onSave={async () => { await SaveConfig({ server, name } as any); setPanel(null); toast('设置已保存') }}
+          voiceBody={voiceSettingsBody}
+        />
+      )}
       {panel === 'logs' && <LogsPanel logs={logs} onClose={() => setPanel(null)} onClear={async () => { await ClearLogs(); setLogs(''); toast('日志已清空') }} />}
     </div>
   )
