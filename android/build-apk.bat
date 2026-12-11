@@ -21,7 +21,7 @@ rem  Keep this file ASCII-only: cmd.exe mis-parses UTF-8 text in
 rem  rem/echo lines and silently truncates the surrounding tokens.
 rem ============================================================
 
-set "VER=v0.6.2"
+set "VER=v1.0"
 set "BUILD=%TEMP%\syncwatch-android-build"
 
 rem ---------- 0. local toolchain paths (optional) ----------
