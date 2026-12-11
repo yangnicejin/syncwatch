@@ -16,17 +16,26 @@
         android:fillViewport="true"
         android:overScrollMode="never">
 
+        <!-- v1.0：手机=两列垂直堆叠（视觉与 v0.6.2 等价）；平板=改 HORIZONTAL 并把表单列排到前面，
+             由 MainActivity.applyHomeLayout() 在运行时切换。控件与文案都只有一份，不做 layout 变体。 -->
         <LinearLayout
+            android:id="@+id/homeRoot"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_horizontal"
-            android:orientation="vertical"
-            android:paddingStart="20dp"
-            android:paddingTop="36dp"
-            android:paddingEnd="20dp"
-            android:paddingBottom="32dp">
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:id="@+id/homeBrandColumn"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:paddingStart="20dp"
+                android:paddingTop="36dp"
+                android:paddingEnd="20dp">
 
             <FrameLayout
+                android:id="@+id/brandBadge"
                 android:layout_width="58dp"
                 android:layout_height="58dp"
                 android:background="@drawable/bg_icon_circle">
@@ -41,6 +50,7 @@
             </FrameLayout>
 
             <TextView
+                android:id="@+id/brandTitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"
@@ -50,6 +60,7 @@
                 android:textSize="30sp" />
 
             <TextView
+                android:id="@+id/brandLatin"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="3dp"
@@ -59,12 +70,54 @@
                 android:textSize="10sp" />
 
             <TextView
+                android:id="@+id/brandTagline"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:text="@string/brand_tagline"
                 android:textColor="@color/text_secondary"
                 android:textSize="13sp" />
+
+            <!-- 以下三段只在平板右栏出现（applyHomeLayout 切换可见性） -->
+            <View
+                android:id="@+id/brandDivider"
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginTop="20dp"
+                android:background="@color/divider"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/brandServerText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:fontFamily="monospace"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/brandPrivacy"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="@string/privacy_note"
+                android:textColor="@color/text_hint"
+                android:textSize="12sp"
+                android:visibility="gone" />
+            </LinearLayout>
+
+            <!-- 表单列：平板在左、手机唯一一列 -->
+            <LinearLayout
+                android:id="@+id/homeFormColumn"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:paddingStart="20dp"
+                android:paddingEnd="20dp"
+                android:paddingBottom="32dp">
 
             <LinearLayout
                 android:id="@+id/homeCard"
@@ -335,6 +388,7 @@
             </LinearLayout>
 
             <TextView
+                android:id="@+id/homePrivacy"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
@@ -342,6 +396,7 @@
                 android:text="@string/privacy_note"
                 android:textColor="@color/text_hint"
                 android:textSize="11sp" />
+            </LinearLayout>
         </LinearLayout>
     </ScrollView>
 

@@ -66,6 +66,19 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     private lateinit var joinScreen: ScrollView
     private lateinit var playerScreen: View
     private lateinit var homeCard: View
+
+    // v1.0 首页两列容器（T10）：手机垂直堆叠 = v0.6.2 视觉；平板改 HORIZONTAL 并把表单列放前面
+    private lateinit var homeRoot: LinearLayout
+    private lateinit var homeBrandColumn: LinearLayout
+    private lateinit var homeFormColumn: LinearLayout
+    private lateinit var brandBadge: View
+    private lateinit var brandTitle: TextView
+    private lateinit var brandLatin: TextView
+    private lateinit var brandTagline: TextView
+    private lateinit var brandDivider: View
+    private lateinit var brandServerText: TextView
+    private lateinit var brandPrivacy: TextView
+    private lateinit var homePrivacy: TextView
     private lateinit var tabCreate: TextView
     private lateinit var tabJoin: TextView
     private lateinit var etServer: EditText
@@ -297,6 +310,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
 
         bindViews()
         setupListeners()
+        applyHomeLayout()
 
         isJoinMode = cfg.getString("mode", "create") == "join"
         applyModeUi(false)
@@ -340,6 +354,17 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         joinScreen = findViewById(R.id.joinScreen)
         playerScreen = findViewById(R.id.playerScreen)
         homeCard = findViewById(R.id.homeCard)
+        homeRoot = findViewById(R.id.homeRoot)
+        homeBrandColumn = findViewById(R.id.homeBrandColumn)
+        homeFormColumn = findViewById(R.id.homeFormColumn)
+        brandBadge = findViewById(R.id.brandBadge)
+        brandTitle = findViewById(R.id.brandTitle)
+        brandLatin = findViewById(R.id.brandLatin)
+        brandTagline = findViewById(R.id.brandTagline)
+        brandDivider = findViewById(R.id.brandDivider)
+        brandServerText = findViewById(R.id.brandServerText)
+        brandPrivacy = findViewById(R.id.brandPrivacy)
+        homePrivacy = findViewById(R.id.homePrivacy)
         tabCreate = findViewById(R.id.tabCreate)
         tabJoin = findViewById(R.id.tabJoin)
         etServer = findViewById(R.id.etServer)
@@ -604,11 +629,117 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         return name to size
     }
 
+    /**
+     * 首页布局：手机原地不动（垂直堆叠 = v0.6.2 逐项一致），平板切成"左表单 / 右品牌区"。
+     *
+     * 为什么用运行时 LayoutParams 而不是 layout-sw600dp 变体：本次 Activity 声明了
+     * configChanges，折叠屏展开/合上时**不会**重新 inflate，资源变体根本不生效；
+     * 而 setContentView 重来会销毁播放器与语音连接。所以这里所有差异都用代码落地。
+     *
+     * 幂等：onCreate 与 onConfigurationChanged 都会调用。
+     */
+    private fun applyHomeLayout() {
+        val tablet = isTablet
+
+        // ---- 列顺序与方向 ----
+        if (tablet) {
+            // 平板：表单在左、品牌在右 → 表单列移到 index 0（removeView + addView 会保留子 View 状态）
+            if (homeRoot.indexOfChild(homeFormColumn) != 0) {
+                homeRoot.removeView(homeFormColumn)
+                homeRoot.addView(homeFormColumn, 0)
+            }
+            homeRoot.orientation = LinearLayout.HORIZONTAL
+            homeRoot.gravity = Gravity.CENTER_VERTICAL
+        } else {
+            if (homeRoot.indexOfChild(homeBrandColumn) != 0) {
+                homeRoot.removeView(homeBrandColumn)
+                homeRoot.addView(homeBrandColumn, 0)
+            }
+            homeRoot.orientation = LinearLayout.VERTICAL
+            homeRoot.gravity = Gravity.NO_GRAVITY
+        }
+
+        val screenWidth = resources.displayMetrics.widthPixels
+        val formWidth = min(
+            resources.getDimensionPixelSize(R.dimen.home_card_max_width),
+            (screenWidth * 0.55f).roundToInt()
+        )
+
+        // ---- 品牌列 ----
+        homeBrandColumn.let { col ->
+            val side = if (tablet) resources.getDimensionPixelSize(R.dimen.home_side_padding) else dp(20)
+            col.setPadding(side, if (tablet) 0 else dp(36), side, if (tablet) dp(32) else 0)
+            col.gravity = if (tablet) Gravity.CENTER else Gravity.CENTER_HORIZONTAL
+            (col.layoutParams as LinearLayout.LayoutParams).apply {
+                width = if (tablet) 0 else LinearLayout.LayoutParams.MATCH_PARENT
+                weight = if (tablet) 1f else 0f
+                col.layoutParams = this
+            }
+        }
+        val badgeTarget =
+            if (tablet) resources.getDimensionPixelSize(R.dimen.brand_icon_tablet) else dp(58)
+        (brandBadge.layoutParams as LinearLayout.LayoutParams).apply {
+            width = badgeTarget
+            height = badgeTarget
+            brandBadge.layoutParams = this
+        }
+        (brandBadge as android.view.ViewGroup).getChildAt(0)?.let { icon ->
+            (icon.layoutParams as android.widget.FrameLayout.LayoutParams).apply {
+                width = if (tablet) dp(40) else dp(28)
+                height = if (tablet) dp(40) else dp(28)
+                icon.layoutParams = this
+            }
+        }
+        brandTitle.setTextSize(
+            android.util.TypedValue.COMPLEX_UNIT_SP,
+            if (tablet) resources.getDimension(R.dimen.brand_title_tablet) else 30f
+        )
+        brandTagline.setTextSize(
+            android.util.TypedValue.COMPLEX_UNIT_SP,
+            if (tablet) resources.getDimension(R.dimen.brand_tagline_tablet) else 13f
+        )
+
+        // ---- 表单列 ----
+        homeFormColumn.let { col ->
+            val side = if (tablet) dp(22) else dp(20)
+            col.setPadding(side, 0, side, dp(32))
+            col.gravity = if (tablet) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
+            (col.layoutParams as LinearLayout.LayoutParams).apply {
+                width = if (tablet) formWidth else LinearLayout.LayoutParams.MATCH_PARENT
+                weight = if (tablet) 0f else 0f
+                col.layoutParams = this
+            }
+        }
+
+        // ---- 只在平板出现的三段 / 只在手机出现的隐私文案 ----
+        val tabletOnly = if (tablet) View.VISIBLE else View.GONE
+        brandDivider.visibility = tabletOnly
+        brandServerText.visibility = tabletOnly
+        brandPrivacy.visibility = tabletOnly
+        homePrivacy.visibility = if (tablet) View.GONE else View.VISIBLE
+
+        updateBrandServerText()
+        updateHomeCardWidth()
+    }
+
+    /** 平板右栏的服务器地址：优先当前房间的地址，退回设置里填的地址。 */
+    private fun updateBrandServerText() {
+        if (!::brandServerText.isInitialized) return
+        val value = currentServer.ifBlank { etServer.text.toString().trim() }
+        brandServerText.text = if (value.isBlank()) "服务器 · 未配置" else "服务器 · $value"
+    }
+
     private fun updateHomeCardWidth() {
         val screenWidth = resources.displayMetrics.widthPixels
         val maxWidth = resources.getDimensionPixelSize(R.dimen.home_card_max_width)
-        val available = (screenWidth - dp(40)).coerceAtLeast(dp(240))
-        val target = min(maxWidth, available)
+        val target = if (isTablet) {
+            // 平板：表单列宽度再减去左右各 22dp 内边距
+            val formWidth = min(maxWidth, (screenWidth * 0.55f).roundToInt())
+            (formWidth - dp(44)).coerceAtLeast(dp(240))
+        } else {
+            // 手机：与 v0.6.2 完全一致的公式
+            min(maxWidth, (screenWidth - dp(40)).coerceAtLeast(dp(240)))
+        }
         val params = homeCard.layoutParams ?: return
         params.width = target
         homeCard.layoutParams = params
@@ -742,6 +873,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         playerControl.setRoomCode(currentRoom)
         panelServerText.text = if (currentServer.isBlank()) "" else "服务器 · $currentServer"
         drawerServerText.text = panelServerText.text
+        updateBrandServerText()
     }
 
     private fun startProgressTicker() {
@@ -1846,6 +1978,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         // 顺序很重要：先重算 isTablet，再一次性下发方向，最后按新尺寸重排页面。
         isTablet = TabletUi.isTablet(this)
         TabletUi.applyOrientation(this, isTablet, isFullscreen)
+        applyHomeLayout()
         updateHomeCardWidth()
         if (isPlayerVisible) {
             playerScreen.post { applyPlayerLayout() }
