@@ -32,6 +32,7 @@ import {
   IconSettings, IconSpeakerSlash, IconUsers, IconVolume,
 } from './Icons'
 import { useVoice } from './useVoice'
+import { useDucking } from './useDucking'
 
 type Page = 'home' | 'create' | 'join' | 'player'
 type Panel = null | 'members' | 'settings' | 'logs'
@@ -140,8 +141,46 @@ export default function App() {
   const voice = useVoice({ active: page === 'player', toast })
   const vis = voice.voiceUiVisible()
 
-  /** 设置面板「语音」分区（T08 骨架，控件由 T06/T07 填入） */
-  const voiceSettingsBody = <VoiceSettingsPlaceholder />
+  // 说话时压低影片音量（T06）：ducking 开关持久化在 config.ducking（缺省开）
+  const [duckEnabled, setDuckEnabled] = useState(true)
+  useEffect(() => {
+    GetConfig().then((c: any) => {
+      if (typeof c?.ducking === 'boolean') setDuckEnabled(c.ducking)
+    }).catch(() => undefined)
+  }, [])
+
+  const duck = useDucking({
+    enabled: duckEnabled,
+    active: page === 'player',
+    micOn: voice.micOn,
+    paused,
+    initialBase: volume,
+    subscribeLevel: voice.subscribeLevel,
+    // 唯一的下发出口：ducking 决定发 base 还是 round(base*0.3)
+    apply: (v: number) => { SetVolume(v).catch(() => undefined) },
+  })
+
+  /** 设置面板「语音」分区：T06 的 ducking 开关 + T07 的设备下拉 / 重试麦克风 */
+  const voiceSettingsBody = (
+    <>
+      <div className="settings-row">
+        <div className="settings-row-main">
+          <span className="settings-row-title">说话时压低影片音量</span>
+          <span className="dim small">说话时影片音量降到 30%，安静约 1 秒后恢复</span>
+        </div>
+        <label className="switch" data-voice="ducking" title="说话时压低影片音量">
+          <input
+            type="checkbox"
+            checked={duckEnabled}
+            onChange={(e) => { void toggleDucking(e.currentTarget.checked) }}
+          />
+          <span className="switch-track" />
+        </label>
+      </div>
+
+    </>
+  )
+
   // 轻量 OSD：调音量 / 快进快退时在画面下方闪一下，不堆通知
   const showOsd = useCallback((text: string) => {
     setOsd(text)
@@ -309,8 +348,15 @@ export default function App() {
   useEffect(() => {
     if (page !== 'player') return
     GetState().then((s: any) => {
-      if (typeof s?.volume === 'number') setVolume(Math.round(s.volume))
+      if (typeof s?.volume === 'number') {
+        const v = Math.round(s.volume)
+        setVolume(v)
+        // ducking 的 base 是"用户意图值"的唯一真源，进房初始化也要喂给它
+        duck.setBase(v)
+      }
     }).catch(() => { })
+    // duck.setBase 是稳定引用；只在换页时同步一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page])
 
   // 全屏：鼠标静止 2 秒后隐藏控制条
@@ -420,9 +466,32 @@ export default function App() {
     try { await SetRate(r) } catch (e: any) { toast(String(e), 'error') }
   }
 
-  const changeVolume = async (v: number) => {
-    setVolume(v)
-    try { await SetVolume(v) } catch { /* 忽略 */ }
+  /**
+   * 所有改影片音量的入口（滑杆 / ↑↓ / M 静音 / OSD 提示）都收敛到这里（T06 §3.4）。
+   * 这里只改"用户意图值"，真正下发由 useDucking 决定（下沉中发 round(base*0.3)，否则发 base）——
+   * 这样"下沉期间手调音量，松口后恢复到新值"才是天然成立的（US-8 AC4）。
+   */
+  const changeVolume = (v: number) => {
+    const next = Math.max(0, Math.min(100, Math.round(v)))
+    setVolume(next)
+    duck.setBase(next)
+  }
+
+  /** ducking 开关：只持久化这一个字段，合并其他字段后落盘（不覆盖 server/name/lastVideo） */
+  const toggleDucking = async (on: boolean) => {
+    setDuckEnabled(on)
+    LogMsg(`[voice] ducking switch=${on}`)
+    try {
+      const c: any = await GetConfig()
+      await SaveConfig({
+        server: c?.server ?? '',
+        name: c?.name ?? '',
+        lastVideo: c?.lastVideo ?? '',
+        ducking: on,
+      } as any)
+    } catch (e: any) {
+      LogMsg('[voice] 保存 ducking 失败: ' + String(e))
+    }
   }
 
   const nudgeVolume = (delta: number) => {
@@ -999,24 +1068,6 @@ function SettingsPanel(props: {
           <button className="btn primary" onClick={props.onSave}>保存</button>
         </div>
       </div>
-    </div>
-  )
-}
-
-// v1.0 设置面板「语音」分区（T08 骨架）。
-// 这一轮只放一行"说话时压低影片音量"的占位（disabled），
-// T06 会用受控开关替换它，T07 再追加设备下拉与「重试麦克风」。
-function VoiceSettingsPlaceholder() {
-  return (
-    <div className="settings-row">
-      <div className="settings-row-main">
-        <span className="settings-row-title">说话时压低影片音量</span>
-        <span className="dim small">说话时影片音量降到 30%，安静约 1 秒后恢复</span>
-      </div>
-      <label className="switch" title="即将开放">
-        <input type="checkbox" disabled />
-        <span className="switch-track" />
-      </label>
     </div>
   )
 }
