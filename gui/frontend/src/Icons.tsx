@@ -149,3 +149,21 @@ export const IconSpeakerSlash = ({ size, className }: P) => (
     <path d="M3 3l18 18" />
   </svg>
 )
+
+/* ---------- v1.0 控制条：±10 秒（T08） ---------- */
+// 用"双三角"（skip 语义）而不是在图标里塞数字：图标集只走 stroke/fill，
+// 塞 "10" 只能靠 <text>，会跟字体/DPI 打架。具体是 10 秒由 title 与 OSD 负责说明。
+
+export const IconRewind10 = ({ size, className }: P) => (
+  <svg {...base(size)} className={className}>
+    <path d="M13.5 6.5v11L6 12l7.5-5.5z" fill="currentColor" stroke="none" />
+    <path d="M21 6.5v11L13.5 12 21 6.5z" fill="currentColor" stroke="none" />
+  </svg>
+)
+
+export const IconForward10 = ({ size, className }: P) => (
+  <svg {...base(size)} className={className}>
+    <path d="M10.5 6.5v11L18 12l-7.5-5.5z" fill="currentColor" stroke="none" />
+    <path d="M3 6.5v11L10.5 12 3 6.5z" fill="currentColor" stroke="none" />
+  </svg>
+)

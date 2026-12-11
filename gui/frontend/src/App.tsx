@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import './App.css'
 import {
   ChooseVideo,
@@ -26,9 +27,9 @@ import {
 import { EventsOn } from '../wailsjs/runtime/runtime'
 import {
   IconAlert, IconArrowRight, IconBack, IconCheck, IconClose, IconCopy,
-  IconExitFullscreen, IconFilm, IconFullscreen, IconLink, IconLog,
-  IconMic, IconMicOff, IconMute, IconPause, IconPlay, IconPlus, IconSettings,
-  IconSpeakerSlash, IconUsers, IconVolume,
+  IconExitFullscreen, IconFilm, IconForward10, IconFullscreen, IconLink, IconLog,
+  IconMic, IconMicOff, IconMute, IconPause, IconPlay, IconPlus, IconRewind10,
+  IconSettings, IconSpeakerSlash, IconUsers, IconVolume,
 } from './Icons'
 import { useVoice } from './useVoice'
 
@@ -139,6 +140,8 @@ export default function App() {
   const voice = useVoice({ active: page === 'player', toast })
   const vis = voice.voiceUiVisible()
 
+  /** 设置面板「语音」分区（T08 骨架，控件由 T06/T07 填入） */
+  const voiceSettingsBody = <VoiceSettingsPlaceholder />
   // 轻量 OSD：调音量 / 快进快退时在画面下方闪一下，不堆通知
   const showOsd = useCallback((text: string) => {
     setOsd(text)
@@ -595,6 +598,7 @@ export default function App() {
             check={serverCheck} onCheck={checkServer} version={version}
             onClose={() => setPanel(null)}
             onSave={async () => { await SaveConfig({ server, name } as any); setPanel(null); toast('设置已保存') }}
+            voiceBody={voiceSettingsBody}
           />
         )}
         {panel === 'logs' && <LogsPanel logs={logs} onClose={() => setPanel(null)} onClear={async () => { await ClearLogs(); setLogs(''); toast('日志已清空') }} />}
@@ -672,6 +676,7 @@ export default function App() {
             check={serverCheck} onCheck={checkServer} version={version}
             onClose={() => setPanel(null)}
             onSave={async () => { await SaveConfig({ server, name } as any); setPanel(null); toast('设置已保存') }}
+            voiceBody={voiceSettingsBody}
           />
         )}
         {panel === 'logs' && <LogsPanel logs={logs} onClose={() => setPanel(null)} onClear={async () => { await ClearLogs(); setLogs(''); toast('日志已清空') }} />}
@@ -795,6 +800,13 @@ export default function App() {
             <button className="play-btn" onClick={toggle} title={paused ? '播放' : '暂停'}>
               {paused ? <IconPlay size={20} /> : <IconPause size={20} />}
             </button>
+            {/* §5.4 第 2/3 位：−10s / +10s。走 nudgeSeek，沿用"连按累积 + 260ms 防抖 + 上报 seek"的既有语义 */}
+            <button className="icon-btn" title="快退 10 秒" onClick={() => nudgeSeek(-10)}>
+              <IconRewind10 size={18} />
+            </button>
+            <button className="icon-btn" title="快进 10 秒" onClick={() => nudgeSeek(10)}>
+              <IconForward10 size={18} />
+            </button>
             <span className="time mono">{fmtTime(pos)}</span>
             <input
               className="scrub" type="range" min={0} max={dur > 0 ? dur : 1} step={0.2}
@@ -850,6 +862,11 @@ export default function App() {
                 onChange={(e) => changeVolume(Number(e.currentTarget.value))}
                 onPointerUp={(e) => e.currentTarget.blur()} />
             </div>
+
+            {/* §5.4 第 11 位：全屏（顶栏那颗保留，控制条这颗是给"手不离控制条"的场景） */}
+            <button className="icon-btn" title={full ? '退出全屏' : '全屏 (F)'} onClick={toggleFull}>
+              {full ? <IconExitFullscreen size={18} /> : <IconFullscreen size={18} />}
+            </button>
 
             <button className="btn ghost sm" onClick={() => setConfirmLeave(true)}>离开</button>
           </div>
@@ -921,6 +938,8 @@ function SettingsPanel(props: {
   check: string; onCheck: () => void
   version?: string
   onClose: () => void; onSave: () => void
+  /** v1.0 语音分区：T08 先立骨架，控件由 T06（ducking）/ T07（设备）填入 */
+  voiceBody?: ReactNode
 }) {
   const loopback = isLoopback(props.server)
   return (
@@ -957,6 +976,14 @@ function SettingsPanel(props: {
             <input className="input" value={props.name} onChange={(e) => props.setName(e.target.value)} maxLength={16} />
           </label>
 
+          {/* 语音分区：标题 + 容器（§5.4）；分区始终存在，内部控件由语音可用性决定渲染与否 */}
+          <div className="settings-section" data-voice-settings>
+            <div className="settings-section-head">语音</div>
+            <div className="settings-section-body">
+              {props.voiceBody}
+            </div>
+          </div>
+
           <div className="note">
             <IconLink size={15} />
             <span>播放器使用程序目录下的 <code>mpv\mpv.exe</code>；找不到时可用环境变量 <code>SYNCWATCH_MPV</code> 指定。</span>
@@ -972,6 +999,24 @@ function SettingsPanel(props: {
           <button className="btn primary" onClick={props.onSave}>保存</button>
         </div>
       </div>
+    </div>
+  )
+}
+
+// v1.0 设置面板「语音」分区（T08 骨架）。
+// 这一轮只放一行"说话时压低影片音量"的占位（disabled），
+// T06 会用受控开关替换它，T07 再追加设备下拉与「重试麦克风」。
+function VoiceSettingsPlaceholder() {
+  return (
+    <div className="settings-row">
+      <div className="settings-row-main">
+        <span className="settings-row-title">说话时压低影片音量</span>
+        <span className="dim small">说话时影片音量降到 30%，安静约 1 秒后恢复</span>
+      </div>
+      <label className="switch" title="即将开放">
+        <input type="checkbox" disabled />
+        <span className="switch-track" />
+      </label>
     </div>
   )
 }
