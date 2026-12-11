@@ -93,6 +93,7 @@ cd server && go build -o syncwatch-server . && PORT=8995 ./syncwatch-server
 | 形态 | 单窗口，mpv 画面内嵌在界面里 | 命令行四步问答 + 独立 mpv 窗口 |
 | 房间码 | 顶部显示，点一下复制 | 控制台彩色横幅 + 自动复制 |
 | 成员 / 片源 | 右侧成员面板，标出谁在缓冲、时长是否一致 | 控制台文字列表 |
+| 语音（v1.0） | 支持：麦克风、静音对方、对方语音音量、设备选择、说话时压低影片 | 不支持（命令行形态，无音频链路） |
 | 分发包 | `syncwatch-windows-gui-<版本>.zip`（Releases 里下载，或本地 `一起看-windows-v<版本>.zip`） | `syncwatch-windows-portable.zip` |
 | 谁构建 | 本地打包后手动附到 Release | CI 打 tag 时自动构建 |
 
@@ -106,7 +107,7 @@ cd gui
 powershell -ExecutionPolicy Bypass -File ..\windows\fetch-mpv.ps1   :: 准备播放内核（与命令行版共用同一份 mpv）
 echo 你的IP:8995 > server.txt                                       :: 预置地址，打包时会带上
 build.bat                                                           :: 等价 wails build -platform windows/amd64
-打包.bat                                                             :: 产出 dist\一起看-windows-v0.5.1.zip
+打包.bat                                                             :: 产出 dist\一起看-windows-v1.0.zip
 ```
 
 解压后双击 `开始一起看.bat`。包内若带 `server.txt` 会自动读取；不带则首次打开点右上角齿轮填 `1.2.3.4:8995`，填完可点「测试连接」确认。
@@ -117,13 +118,14 @@ build.bat                                                           :: 等价 wa
 
 ```
 首页填昵称 → 创建房间 / 加入房间 → 选择本地视频 → 进播放页
-播放页：顶部  片名 + 房间码（点击复制）+ 连接状态 + 服务器地址 + 时间
+播放页：顶部  片名 + 房间码（点击复制）+ 连接状态 + 服务器地址 + 时间 + 设置
         中间  视频（内嵌在同一个窗口里，不是独立窗口）
-        底部  播放/暂停 · 进度 · 倍速 · 音量 · 离开
-        右侧  成员面板（谁在播放、谁在缓冲、片源时长是否一致）
+        底部  播放/暂停 · −10s · +10s · 时间 · 进度 · 总时长 · 倍速
+              · 麦克风 · 静音对方 · 影片音量 · 全屏 · 离开
+        右侧  成员面板（谁在播放、谁在缓冲、片源时长是否一致）+ 对方语音音量
 ```
 
-播放页的快捷操作（v0.5.1）：
+播放页的快捷操作（v1.0）：
 
 | 操作 | 效果 |
 |---|---|
@@ -133,7 +135,34 @@ build.bat                                                           :: 等价 wa
 | ↑ / ↓ | 音量 ±5（只影响自己） |
 | F / M / Esc | 全屏 / 静音 / 收起成员面板或退出全屏 |
 
-> 设计与实施记录见 [docs/06-Windows客户端GUI设计.md](docs/06-Windows客户端GUI设计.md)（第 12 章是技术验证结论与踩坑清单）。
+> 设计与实施记录见 [docs/06-Windows客户端GUI设计.md](docs/06-Windows客户端GUI设计.md)（第 12 章是技术验证结论与踩坑清单，第 14 章是 v1.0 语音与播放页统一）。
+
+#### 一并说话（v1.0，可选）
+
+语音和 Android 是同一套服务端能力：**服务端额外部署 LiveKit 容器**（`LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET`），并在 `hello` 里下发 `voiceUrl` / `voiceToken` 才会启用，配置方法见 [docs/branches/android-voice/03-voice-deploy.md](docs/branches/android-voice/03-voice-deploy.md)。
+
+**没配 LiveKit 时，所有语音入口都不渲染**——控制条、成员面板、设置里的语音分区整段都不出现（不是灰按钮、不留空位），其余功能一字不差。同步协议没有变化，v1.0 客户端和 v0.6.x 手机、v0.5.1 电脑可以同房互通。
+
+入口位置：
+
+| 位置 | 控件 | 作用 |
+|---|---|---|
+| 底部控制条 | 麦克风 | 开 / 关自己的麦（首次会申请麦克风权限） |
+| 底部控制条 | 静音对方 | 把对方语音静音 / 恢复，**只影响本机**，不通知对方、不退房 |
+| 右侧成员面板底部 | 对方语音音量 0–200% | 只改本机听到的对方语音大小，默认 100%，步进 10%，下次启动沿用 |
+| 顶栏齿轮 → 设置 → 语音 | 麦克风设备 / 扬声器设备 | 指定用哪个麦、从哪个扬声器出声，选完立即生效并记住 |
+| 顶栏齿轮 → 设置 → 语音 | 说话时压低影片音量 | **默认开启**：你一开口，影片音量降到 30%，安静约 1 秒后自动恢复原值 |
+
+几条语义要和手机端对齐：
+
+- **静音优先于滑杆**：静音状态下把滑杆从 100% 拖到 200%，依然是听不见；解除静音后按 200% 生效。
+- **语音音量与影片音量完全隔离**：滑杆只改对方语音这一路增益，不改变对方麦克风，也不动影片音量。
+- **只改本机**，不同步给房间里的其他人。
+- **说话时压低影片**只在你开麦时触发；关麦、暂停、离房都会立刻把影片音量还原。压低期间手动调过影片音量，松口后恢复到**新值**，不会跳回旧值。
+- **设备被拔掉**（USB 耳机拔了、蓝牙断了）会自动切回系统默认设备，并给一次提示，不会静音死锁。
+- 语音断线只影响语音：播放继续、进度照样同步，语音会自己重连。
+
+> **只听不说**：极少数环境下（WebView2 取不到麦克风、或系统里拒绝了录音权限）会自动降级为**只能听、不能说**——对方的声音照常播放，麦克风按钮禁用并标注原因，设置里有一次「重试麦克风」入口（插上麦克风后点它即可恢复开麦）。这个降级绝不阻塞播放同步。
 
 #### 控制台版（排障用）
 
@@ -179,14 +208,23 @@ build.bat        :: 会把 server.txt 里的地址编译进 exe
 
 ```bat
 cd android
-build-apk.bat            :: 产出 dist\一起看-android-v0.6.2.apk
+build-apk.bat            :: 产出 dist\一起看-android-v1.0.apk
 ```
 
 需要 JDK 17 + Android SDK（compileSdk 34）。构建脚本会自动处理中文路径问题（把工程复制到临时目录再编译），也支持用 `local.properties` 里的 `syncwatch.server` 把默认服务器地址写进 APK。发布包只保留 `arm64-v8a` / `armeabi-v7a`，模拟器需要 x86 时自行在 `app/build.gradle` 的 `abiFilters` 临时放开。
 
 界面流程（v0.5.2-ui 起）：昵称 → 创建房间 / 加入房间（分段切换）→ 选本地视频 → 进房；服务器地址收进「高级设置」，不再挡在主流程上。
 
-播放页分两种形态：竖屏是「视频 + 房间信息」（房间码一键复制、在线人数、成员摘要、片源时长提示）；点全屏进入横屏沉浸模式，信息收进控制层和成员抽屉，手机与平板各自适配（平板按 600dp 分双栏）。
+播放页按设备分两套形态（v1.0 起）：
+
+| | 手机 | 平板（smallestWidth ≥ 600dp） |
+|---|---|---|
+| 屏幕方向 | 锁竖屏；只有点全屏才转横屏 | **整个应用固定横屏**（含首页表单），可左右翻转，不给竖屏入口 |
+| 播放页 | 竖屏「视频 + 房间信息」，点全屏进入横屏沉浸 | 左视频 + 右 340dp 常驻信息栏；信息栏一直可见，成员列表直接摊开 |
+| 全屏 | 信息收进控制层与成员抽屉 | 隐藏右栏、视频铺满、控制条自动隐藏；**退出全屏仍回到横屏双栏** |
+| 首页 | 单列垂直表单 | 左表单 + 右品牌区（应用名、一句话说明、当前服务器地址、隐私说明） |
+
+平板判定只认 `smallestScreenWidthDp ≥ 600`：折叠屏展开、系统分屏、外接显示器只要跨过 600dp 就按平板布局，合上回到手机布局，播放不中断。**手机端行为与 v0.6.2 逐项一致**。
 
 播放手势（v0.5.2-ui，Android）：
 
@@ -266,7 +304,9 @@ syncwatch/
 │   ├── 05-Android客户端.md     使用与构建
 │   ├── 06-Windows客户端GUI设计.md  图形版设计稿 + 实施记录 + 踩坑清单
 │   ├── 07-Android客户端现代化UI设计.md  视觉规范、布局线框、手势规则
-│   └── 08-Android客户端现代化UI实施.md  文件级改造步骤、同步约束、验收用例
+│   ├── 08-Android客户端现代化UI实施.md  文件级改造步骤、同步约束、验收用例
+│   ├── 09-v1.0-增量PRD.md      v1.0 只描述本次变更：需求池、界面规格、降级矩阵
+│   └── 10-v1.0-架构与任务分解.md  v1.0 的模块边界、改动清单与任务拆解
 ├── server/                    ← Go WebSocket 信令服务器（全部逻辑在 main.go）
 │   ├── main.go                 房间管理、权威状态机、心跳、限流
 │   ├── Dockerfile
@@ -280,7 +320,7 @@ syncwatch/
 │   ├── player.go               mpv 启停与 JSON IPC
 │   ├── win32.go                mpv 宿主子窗口 + 专用 UI 线程
 │   ├── build.bat / 打包.bat     编译与打分发 zip
-│   └── frontend/               React + TypeScript 界面
+│   └── frontend/               React + TypeScript 界面（语音在 useVoice / useDucking）
 ├── windows/                   ← Windows 命令行客户端（保留用于排障）
 │   ├── main.go                 连接、同步逻辑、mpv 事件处理
 │   ├── ui.go                   控制台配色、房间码横幅、剪贴板、窗口标题
@@ -291,12 +331,14 @@ syncwatch/
 ├── android/                   ← Android 客户端（Kotlin + Media3）
 │   └── app/src/main/java/com/syncwatch/app/
 │       ├── MainActivity.kt     界面与播放器
+│       ├── TabletUi.kt        平板判定与方向的唯一来源（v1.0）
+│       ├── VoiceClient.kt      可选语音（LiveKit）客户端
 │       ├── SyncEngine.kt       WebSocket 状态机、回声抑制、心跳
 │       └── Protocol.kt         消息构造
 ├── tools/                     ← 联调工具（不是产品代码）
 │   ├── sim/                    模拟多个成员进房，做协议回归
 │   └── ctl/                    对指定房间发单条 play/pause/seek
-├── dist/                      ← 构建产物（不入库，包内含内置地址）
+├── dist/                      ← 构建产物（不入库，包内含内置地址）；旧版本在 dist/archive/
 └── .github/workflows/build.yml 打 tag 自动编译并发布 Release
 ```
 
@@ -380,6 +422,7 @@ current = position + (now - anchor) * rate      // 仅在 playing 时累加
 | `gui/frontend/node_modules/`、`gui/build/` | 前端依赖与 Wails 构建产物 | 否 |
 | `android/local.properties` | `sdk.dir` 与 `syncwatch.server` | 否（有 `.example`） |
 | `local-env.bat` | 本机 Go / JDK / SDK 路径，构建脚本自动读取 | 否（有 `.example`） |
+| `%APPDATA%\SyncWatch\config.json` | 图形版本地配置：服务器地址、昵称、影片音量、对方语音音量、压低影片开关、麦克风/扬声器设备 | 否（本机生成，不含密码） |
 | `SYNCWATCH_SERVER` 环境变量 | 临时覆盖客户端服务器地址（调试用） | — |
 
 ## 技术栈
@@ -393,6 +436,7 @@ current = position + (now - anchor) * rate      // 仅在 playing 时累加
 | Android SDK | compileSdk 34 / minSdk 24 | Android 7.0+ |
 | Kotlin | 1.9.24 | |
 | Media3 | 1.3.1 | ExoPlayer |
+| LiveKit | 可选 | 语音：Android 用 LiveKit Android SDK，图形版用 `livekit-client`（跑在 WebView2）；服务端未配置时不启用 |
 | mpv | 任意较新版本 | Windows 播放内核，`fetch-mpv.ps1` 自动取最新 |
 | Wails | v2.17 | Windows 图形壳（WebView2） |
 | React / Vite | 18 / 7 | 图形界面 |
@@ -403,9 +447,9 @@ current = position + (now - anchor) * rate      // 仅在 playing 时累加
 |---|---|---|
 | 服务端二进制 | `cd server && go build -o syncwatch-server .` | 本地 / CI（linux amd64 + arm64） |
 | 图形版 exe | `gui\build.bat`（= `wails build -platform windows/amd64`） | **仅本地** |
-| 图形版 zip | `gui\打包.bat` → `dist\一起看-windows-v0.5.1.zip` | 本地构建；公开版手动附到 Release |
+| 图形版 zip | `gui\打包.bat` → `dist\一起看-windows-v1.0.zip` | 本地构建；公开版手动附到 Release |
 | 控制台版 zip | `windows\build.bat` + `windows\打包.bat` | 本地 / CI |
-| Android APK | `android\build-apk.bat` → `dist\一起看-android-v0.6.2.apk` | 本地 / CI |
+| Android APK | `android\build-apk.bat` → `dist\一起看-android-v1.0.apk` | 本地 / CI |
 | 线上部署 | `server\deploy.sh`（rsync + docker compose） | 仅本地 |
 
 **打 tag 自动发布**：推 `v0.6.1` 这类 tag 后，GitHub Actions 编译服务端（amd64 / arm64）、控制台版 Windows 包、Android APK，并在 Releases 页面建版本。**图形版不在 CI 范围内**（workflow 里没有 Node + Wails 步骤），维护者本地打包成 `syncwatch-windows-gui-<版本>.zip` 后手动附上去——这份包不含 `server.txt`。
@@ -421,6 +465,8 @@ Release 里有哪些资产：
 | `syncwatch-android-vX.Y-release.apk` | CI（配了签名 secrets）或维护者本地补 | 正式签名，非 debuggable |
 
 Android 包为什么可能不是 CI 产出的：CI 需要仓库 secrets 里的签名密钥才能出正式包（`ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`）。没配时 CI 只构建 debug 包做排障、**不会放进 Release**，签名包由维护者本地用占位地址构建后补传。所有公开包都不含真实服务器地址，首次使用自己填。
+
+从 v1.0 起 `dist/` 根目录只放**当前版本**的三份产物（私用 APK 含真实地址、公开 APK 含占位地址、Windows 图形版 zip），历史包移到 `dist/archive/` 保留、不删除，方便回退到旧版本对比问题。
 
 发版时版本号散在 7 处，漏一处就会出现"关于里显示 v0.4、包名却是 v0.5"：
 
@@ -522,6 +568,26 @@ v0.5.1 起，如果填的房间码在服务器上不存在（打错、或空房�
 </details>
 
 <details>
+<summary><b>电脑上看不到语音按钮 / 听不到对方 / 对方听不到我</b></summary>
+
+**三个按钮全都不出现**：说明服务端没配置 LiveKit，`hello` 里没有 `voiceUrl` / `voiceToken`。这是设计行为，不是 bug——语音入口在未配置时整个不渲染，播放同步完全不受影响。要让语音生效，得在服务端加 LiveKit 容器并配好三个环境变量。
+
+**能看到按钮但听不到对方**：
+
+1. 对方是否开了麦（他自己那边的麦克风按钮是否亮着）；
+2. 你是否按过「静音对方」——静音状态会在按钮上显示斜杠，再点一次恢复；
+3. 成员面板底部的「对方语音音量」是否被拖到了 0%；
+4. 设置里选的扬声器是不是一个已拔掉的设备（此时会自动切回系统默认，并提示过一次）。
+
+**对方听不到我 / 麦克风按钮是灰的**：说明当前环境取不到麦克风，客户端已降级为「只听不说」，成员面板会写明原因。检查系统设置里的麦克风权限，插好麦克风后到「设置 → 语音」点一次「重试麦克风」即可，不需要重开房间。
+
+**外放时对方听到回声**：戴耳机，或把影片音量调低、把「对方语音音量」调低。回声消除由语音链路处理，但外放音量过大时仍可能有残留。
+
+**语音断了会不会影响一起看**：不会。语音是独立的一路，断了只影响说话，播放与进度同步照常，语音会自己重连。
+
+</details>
+
+<details>
 <summary><b>会被运营商判定 PCDN 吗</b></summary>
 
 本架构不产生任何家庭宽带上行视频流量，只有几十字节的同步指令，家宽侧没有视频分发特征。**红线：永远不要加客户端间 P2P 传视频的功能**，详见 [docs/01-方案设计.md](docs/01-方案设计.md) 第二章。
@@ -536,6 +602,10 @@ v0.5.1 起，如果填的房间码在服务器上不存在（打错、或空房�
 - 明文 `ws://`，无加密。信令里只有进度和昵称，不含任何隐私内容；需要更高安全性可以自行套 TLS 换成 `wss://`，协议不用改
 - 倍速功能在同步时存在bug
 - 语音是可选组件：需要单独部署 LiveKit 容器，`syncwatch` 核心进程仍只做信令；启用后会产生音频媒体流量（每人几十 kbps，按服务器流量计费）
+- 语音是**独立的一路**：容器停掉、语音断线、听不到对方，都只影响说话，播放与进度同步照常
+- 桌面端在少数环境下只能听不能说：WebView2 取不到麦克风、或系统里拒了录音权限时，会明示「当前环境无法使用麦克风，仅可听」并禁用麦克风按钮，设置里留了「重试麦克风」入口；这个降级不影响播放同步
+- 「说话时压低影片音量」按麦克风电平判断，不同麦克风的灵敏度差别较大：环境噪声很大的房间可能误触发，声音很小的麦克风可能不触发，暂未做逐设备校准
+- 平板固定横屏，没有竖屏入口：看 4:3 老片时会留出较大左右黑边（换来的是房间信息常驻、不用来回点）
 - Android 包内置 WebRTC 原生库，APK 从 ~6 MB 变成 ~30 MB（已裁掉 x86/mips/armeabi）
 
 ## 版本演进
@@ -552,7 +622,8 @@ v0.5.1 起，如果填的房间码在服务器上不存在（打错、或空房�
 - `v0.6.2` 对方语音音量可调：成员面板底部滑杆 0–200%（默认 100%，记住上次），只改本机播放增益，和视频音量完全隔离；静音仍优先。仅 Android，服务端与 Windows 不变
 - `v0.6.x`（计划）房主踢人、房间锁、Android 前台 Service
 - `v0.7`（计划）文字聊天（纯信令，成本极低）
-- `v1.0`（计划）一体化安装包、自动更新
+- `v1.0` **功能里程碑**：三端对齐 v1.0。Android 补上平板专用横屏界面——`smallestScreenWidthDp ≥ 600` 判为平板、整个应用固定横屏、首页左表单右品牌区、播放页左视频 + 右 340dp 常驻信息栏、全屏隐藏右栏且退出仍为横屏，手机端行为逐项不变；Windows 补齐手机端已有的语音能力（麦克风、静音对方、对方语音音量 0–200%、麦克风/扬声器设备选择，外加手机没有的「说话时自动压低影片音量」），未配置 LiveKit 时语音入口全部不渲染，取不到麦克风时降级为只听不说；Windows 播放页控制条顺序与 Android 对齐（新增 ±10 秒、语音按钮、播放中可开设置），成员面板行与语音区统一，**首页表单未改**。**服务端与协议零改动**（仍是 `syncwatch-server v0.4 ok`，服务器未重新部署）。产物 `一起看-android-v1.0.apk` / `syncwatch-android-v1.0-release.apk` / `syncwatch-windows-gui-v1.0.zip`，旧包移入 `dist/archive/`
+- `v1.1`（计划）Windows 安装包（Inno Setup / MSI）与三端自动更新
 
 ## 许可与免责
 

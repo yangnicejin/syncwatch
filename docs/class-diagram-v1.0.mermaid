@@ -1,0 +1,118 @@
+%% SyncWatch v1.0 增量类图（Windows 语音子系统）
+%% 对应文档：docs/10-v1.0-架构与任务分解.md §4.1
+%% ★ 标注本次新增/修改
+
+classDiagram
+    class App {
+        -string voiceURL ★T01
+        -string voiceToken ★T01
+        -Config cfg
+        -Player player
+        -SyncClient sync
+        +GetState() map
+        +GetConfig() Config
+        +SaveConfig(Config) error
+        +SetVolume(float64) error
+        +VoiceConfig() map ★T01
+        +onSyncEvent(SyncEvent)
+    }
+    class Config {
+        +string server
+        +string name
+        +string lastVideo
+        +int voiceGainPct ★T01
+        +bool ducking ★T01
+        +string micDeviceId ★T01
+        +string speakerDeviceId ★T01
+        +normalizeConfig() ★T01
+    }
+    class SyncClient {
+        -string voiceURL ★T01
+        -string voiceToken ★T01
+        +Connect(server, room, name, pass) error
+        -handle(Msg)
+        -emit(kind, data)
+    }
+    class Msg {
+        +string type
+        +string room
+        +string state
+        +float64 position
+        +string voiceUrl ★T01
+        +string voiceToken ★T01
+    }
+    class Player {
+        +SetVolume(float64) error
+        +Position() float64
+        +Duration() float64
+    }
+    class VoiceSession {
+        -VoiceState state
+        -bool micEnabled
+        -float gainPct
+        -bool remoteMuted
+        -Room room
+        -function levelCb
+        +connect() Promise
+        +disconnect() void
+        +setMicEnabled(bool) Promise~bool~
+        +setRemoteGain(float) void
+        +setRemoteMuted(bool) void
+        +setMicDevice(string) Promise
+        +setSpeakerDevice(string) Promise
+        +onLevel(cb) function
+        -applyRemoteGain(track)
+    }
+    class VoiceCapabilities {
+        +bool mic
+        +bool speakerSelect
+        +bool enumerate
+    }
+    class DeviceService {
+        +listDevices() Promise
+        +onDeviceChange(cb) function
+        +sinkIdSupported() bool
+        +pickFallback(selected, list) string
+    }
+    class UseVoiceHook {
+        +VoiceState state
+        +bool micAvailable
+        +bool remoteMuted
+        +float gainPct
+        +object voiceCfg
+        +connect(cfg)
+        +toggleMic()
+        +setGain(pct)
+        +toggleMuteRemote()
+        +retryMic()
+        +disconnect()
+    }
+    class DuckingGovernor {
+        -float volumeBase
+        -float volumeApplied
+        -bool ducking
+        -bool enabled
+        +changeVolume(v)
+        +onLevel(rms)
+        -duckStart()
+        -duckEnd()
+    }
+    class AppTsx {
+        +Page page
+        +float volume
+        +onRoomJoined(voiceUrl, voiceToken)
+        +voiceUiVisible(flags)
+    }
+    App --> Config
+    App --> SyncClient
+    App --> Player
+    SyncClient --> Msg
+    AppTsx --> UseVoiceHook
+    AppTsx --> DuckingGovernor
+    UseVoiceHook --> VoiceSession
+    UseVoiceHook --> DeviceService
+    UseVoiceHook --> VoiceCapabilities
+    DuckingGovernor --> VoiceSession
+    DuckingGovernor ..> App : SetVolume / GetState
+    AppTsx ..> App : EventsOn room_joined
+    App ..> AppTsx : EventsEmit room_joined

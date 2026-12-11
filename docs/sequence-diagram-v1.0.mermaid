@@ -1,0 +1,71 @@
+%% SyncWatch v1.0 增量时序图
+%% 对应文档：docs/10-v1.0-架构与任务分解.md §4.3 / §4.4
+
+%% ---------- 时序 1：语音加入 + 增益/静音/ducking（Windows） ----------
+sequenceDiagram
+    participant S as "server/main.go"
+    participant SC as "syncclient.go"
+    participant A as "app.go"
+    participant TS as "App.tsx"
+    participant UV as "useVoice.ts"
+    participant VS as "voice.ts VoiceSession"
+    participant LK as "LiveKit SFU"
+    participant MPV as "player.go mpv"
+
+    S->>SC: hello{voiceUrl, voiceToken}
+    SC->>SC: Msg.VoiceUrl/Token 解析 + 存入 SyncClient
+    SC->>A: emit joined{room,state,position,members,voiceUrl,voiceToken}
+    A->>A: a.voiceURL/voiceToken 赋值
+    A-->>TS: EventsEmit room:joined（含 voiceUrl/voiceToken）
+    TS->>TS: setVoiceCfg({url,token}) + setPage(player)
+    TS->>UV: effect（page=player 且 cfg 变化）
+    UV->>UV: probeVoiceCapabilities()
+    UV->>VS: new VoiceSession({url,token,gainPct,micDeviceId}).connect()
+    VS->>LK: room.connect(url, token, {autoSubscribe:true})
+    LK-->>VS: RoomEvent.Connected
+    VS-->>UV: onState(connected)
+    LK-->>VS: TrackSubscribed(RemoteAudioTrack)
+    VS->>VS: track.attach() + applyRemoteGain(track)
+    Note over VS: effectiveGain = remoteMuted ? 0 : gainPct/100
+    UV-->>TS: state=connected
+
+    TS->>UV: toggleMic()
+    UV->>VS: setMicEnabled(true)
+    VS->>LK: localParticipant.setMicrophoneEnabled(true,{deviceId})
+    LK-->>VS: LocalTrackPublished
+    VS-->>UV: onLevel(rms) 约每 50ms
+    UV->>UV: useDucking.onLevel(rms)
+    UV->>MPV: SetVolume(round(volumeBase*0.30)) 复用现有绑定
+    UV->>MPV: SetVolume(volumeBase) 安静 1000ms 后恢复，误差 0
+
+    TS->>UV: toggleMuteRemote()
+    UV->>VS: setRemoteMuted(true)
+    VS->>VS: 遍历 remoteParticipants 调 track.setVolume(0)
+    Note over VS: 不取消订阅、不发信令、对方无感
+
+    TS->>UV: leaveRoom()
+    UV->>VS: disconnect()
+    VS->>LK: setMicrophoneEnabled(false) + room.disconnect()
+    UV->>MPV: SetVolume(volumeBase) 恢复基线
+
+%% ---------- 时序 2：折叠屏展开（Android 平板分支） ----------
+sequenceDiagram
+    participant OS as "Android"
+    participant MA as "MainActivity"
+    participant TU as "TabletUi"
+    participant PCO as "PlayerControlOverlay"
+    participant PV as "Media3 PlayerView"
+
+    OS->>MA: onConfigurationChanged(smallestScreenWidthDp 580 到 720)
+    MA->>TU: isTablet(this)
+    TU-->>MA: true
+    MA->>MA: isTablet = true
+    MA->>MA: preferredOrientation 不同才赋 requestedOrientation
+    MA->>MA: applyHomeLayout()（单栏切双栏 + 换子序）
+    MA->>PCO: setTabletMode(true) 后 btnMembers 变 GONE
+    MA->>MA: applyTabletChrome()（panelMembersList 常展开、摘要行不可点）
+    MA->>MA: playerScreen.post{ applyPlayerLayout() }
+    MA->>MA: onLayoutChange 兜底（宽高真变才重算，幂等保护）
+    MA->>PV: videoStage 宽度 = 屏宽 - 340dp
+    Note over PV: Surface 未重建，播放位置不跳、不 seek（目标 300ms 内）
+    MA->>MA: applySystemBars(isFullscreen)
