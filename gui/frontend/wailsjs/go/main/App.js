@@ -93,3 +93,7 @@ export function TogglePlay() {
 export function Version() {
   return window['go']['main']['App']['Version']();
 }
+
+export function VoiceConfig() {
+  return window['go']['main']['App']['VoiceConfig']();
+}

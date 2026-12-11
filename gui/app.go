@@ -48,13 +48,92 @@ type App struct {
 	videoName string
 	videoSize int64
 	videoDur  float64
+
+	// v1.0 语音：最近一次 hello 透传下来的 LiveKit 接入信息（受 mu 保护）。
+	// 只是转交给前端的凭据，不做任何本地校验/落盘。
+	voiceURL   string
+	voiceToken string
 }
 
+// 配置缺省值。单独列成常量，normalizeConfig 与测试都用它，避免散落数字。
+const (
+	DefaultVoiceGainPct = 100 // 对方语音音量 100%
+	MaxVoiceGainPct     = 200 // 上限 200%（需求上限）
+)
+
 // Config 持久化在 %APPDATA%\SyncWatch\config.json，不含任何密码。
+//
+// v1.0 新增的四个字段用指针：
+//   - nil  = "这次调用没提供该字段"（旧客户端、旧 config.json、前端的局部保存都走这条），
+//     SaveConfig 会保留当前值而不是覆盖成零值；
+//   - 非 nil 才有语义，因此 0%（静音对方）/ false（关 ducking）/ ""（系统默认设备）
+//     这些"合法零值"能被正确保存 —— 用裸 int/bool 无法区分"没给"与"给了零"，
+//     这正是设计 §3.6 要解决的兼容问题。
 type Config struct {
 	Server    string `json:"server"`
 	Name      string `json:"name"`
 	LastVideo string `json:"lastVideo"`
+
+	// —— v1.0 新增 ——
+	VoiceGainPct    *int    `json:"voiceGainPct,omitempty"`    // 0..200，缺省 100
+	Ducking         *bool   `json:"ducking,omitempty"`         // 缺省 true（PRD §5.4 默认开）
+	MicDeviceId     *string `json:"micDeviceId,omitempty"`     // "" = 系统默认
+	SpeakerDeviceId *string `json:"speakerDeviceId,omitempty"` // "" = 系统默认
+}
+
+// normalizeConfig 补齐缺省值并做范围收敛。读配置之后、存配置之前都必须调用一次。
+//
+// 兼容目标：只有 server/name/lastVideo 的旧 config.json 读进来后
+// 得到 VoiceGainPct=100、Ducking=true、两个 deviceId=""，且不崩。
+func normalizeConfig(c *Config) {
+	if c == nil {
+		return
+	}
+	c.Server = normalizeServer(c.Server)
+	c.Name = strings.TrimSpace(c.Name)
+	c.LastVideo = strings.TrimSpace(c.LastVideo)
+
+	if c.VoiceGainPct == nil {
+		v := DefaultVoiceGainPct
+		c.VoiceGainPct = &v
+	} else {
+		v := *c.VoiceGainPct
+		if v < 0 {
+			v = 0
+		}
+		if v > MaxVoiceGainPct {
+			v = MaxVoiceGainPct
+		}
+		c.VoiceGainPct = &v
+	}
+	if c.Ducking == nil {
+		b := true
+		c.Ducking = &b
+	}
+	if c.MicDeviceId == nil {
+		s := ""
+		c.MicDeviceId = &s
+	}
+	if c.SpeakerDeviceId == nil {
+		s := ""
+		c.SpeakerDeviceId = &s
+	}
+}
+
+// voiceGainPct 取当前音量百分比（nil 时用缺省值）。
+func (c Config) voiceGainPct() int {
+	if c.VoiceGainPct == nil {
+		return DefaultVoiceGainPct
+	}
+	return *c.VoiceGainPct
+}
+
+// ducking 取当前 ducking 开关（nil 时按默认开）。
+func (c Config) ducking() bool {
+	if c.Ducking == nil {
+		return true
+	}
+	return *c.Ducking
 }
 
 func NewApp() *App { return &App{connState: "idle", volume: 100} }
@@ -85,6 +164,7 @@ func (a *App) startup(ctx context.Context) {
 		} else {
 			a.cfg.Server = "127.0.0.1:18998"
 		}
+		normalizeConfig(&a.cfg) // 语音字段也要有缺省值，否则 GetConfig() 会返回 null
 		logf("调试模式: 忽略并禁用配置文件，server=%s", a.cfg.Server)
 		return
 	}
@@ -275,12 +355,18 @@ func loadConfig() Config {
 	var c Config
 	data, err := os.ReadFile(configPath())
 	if err == nil {
-		json.Unmarshal(data, &c)
+		if err := json.Unmarshal(data, &c); err != nil {
+			// 文件损坏/非 JSON：按默认值启动，绝不因为配置坏了打不开程序
+			logf("配置文件解析失败（按默认值启动）: %v", err)
+			c = Config{}
+		}
 	}
+	normalizeConfig(&c)
 	return c
 }
 
 func saveConfigFile(c Config) error {
+	normalizeConfig(&c) // 存盘前再归一化一次，保证文件里字段齐全、取值合法
 	if err := os.MkdirAll(filepath.Dir(configPath()), 0o755); err != nil {
 		return err
 	}
@@ -305,10 +391,36 @@ func (a *App) SaveConfig(c Config) error {
 	if c.LastVideo != "" {
 		a.cfg.LastVideo = c.LastVideo
 	}
+	// 语音字段：nil = 本次调用没提，保留现值；非 nil 才覆盖（含 0% / false / "" 这些合法零值）
+	if c.VoiceGainPct != nil {
+		v := *c.VoiceGainPct
+		if v < 0 {
+			v = 0
+		}
+		if v > MaxVoiceGainPct {
+			v = MaxVoiceGainPct
+		}
+		a.cfg.VoiceGainPct = &v
+	}
+	if c.Ducking != nil {
+		b := *c.Ducking
+		a.cfg.Ducking = &b
+	}
+	if c.MicDeviceId != nil {
+		s := *c.MicDeviceId
+		a.cfg.MicDeviceId = &s
+	}
+	if c.SpeakerDeviceId != nil {
+		s := *c.SpeakerDeviceId
+		a.cfg.SpeakerDeviceId = &s
+	}
+	normalizeConfig(&a.cfg)
 	saved := a.cfg
 	a.mu.Unlock()
 
-	logf("保存配置: server=%q name=%q", saved.Server, saved.Name)
+	logf("保存配置: server=%q name=%q voiceGainPct=%d ducking=%v micDevice=%q speakerDevice=%q",
+		saved.Server, saved.Name, saved.voiceGainPct(), saved.ducking(),
+		*saved.MicDeviceId, *saved.SpeakerDeviceId)
 	if a.debugMode() {
 		return nil // 联调模式只改内存，不落盘
 	}
@@ -507,6 +619,8 @@ func (a *App) stopSync() {
 	a.roomState = ""
 	a.roomCode = ""
 	a.connState = "idle"
+	// 离房/换房要清掉语音凭据：Token 属于"上一个房间"，留着只会让前端连错房间。
+	a.voiceURL, a.voiceToken = "", ""
 	a.mu.Unlock()
 	if sc != nil {
 		sc.Close()
@@ -586,6 +700,7 @@ func (a *App) GetState() map[string]interface{} {
 	size := a.videoSize
 	server := a.cfg.Server
 	vol := a.volume
+	voiceAvailable := a.voiceURL != "" && a.voiceToken != ""
 	a.mu.Unlock()
 
 	if p != nil {
@@ -603,19 +718,31 @@ func (a *App) GetState() map[string]interface{} {
 		}
 	}
 	return map[string]interface{}{
-		"position":  pos,
-		"duration":  dur,
-		"paused":    paused,
-		"volume":    vol,
-		"room":      room,
-		"conn":      conn,
-		"members":   members,
-		"videoName": name,
-		"videoSize": size,
-		"server":    server,
-		"loopback":  isLoopbackAddr(server),
-		"version":   AppVersion,
+		"position":       pos,
+		"duration":       dur,
+		"paused":         paused,
+		"volume":         vol,
+		"room":           room,
+		"conn":           conn,
+		"members":        members,
+		"videoName":      name,
+		"videoSize":      size,
+		"server":         server,
+		"loopback":       isLoopbackAddr(server),
+		"version":        AppVersion,
+		"voiceAvailable": voiceAvailable,
 	}
+}
+
+// VoiceConfig 返回当前房间的 LiveKit 接入信息，供前端迟挂载/重连时取当前值。
+// 无语音（服务端未配置 LIVEKIT_*、或还没进房）时返回空 map —— 前端据此判定"不渲染语音 UI"。
+func (a *App) VoiceConfig() map[string]string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.voiceURL == "" || a.voiceToken == "" {
+		return map[string]string{}
+	}
+	return map[string]string{"url": a.voiceURL, "token": a.voiceToken}
 }
 
 // ---------- 播放控制 ----------
@@ -752,12 +879,19 @@ func (a *App) onSyncEvent(ev SyncEvent) {
 		pos, _ := d["position"].(float64)
 		members, _ := d["members"].([]MemberInfo)
 		again, _ := d["again"].(bool)
+		voiceURL, _ := d["voiceUrl"].(string)
+		voiceToken, _ := d["voiceToken"].(string)
 
-		logf("joined room=%s created=%v again=%v state=%s pos=%.2f members=%d", room, created, again, state, pos, len(members))
+		voiceOn := voiceURL != "" && voiceToken != ""
+		// 只记 token 长度，内容绝不进日志（公开文档/issue 里贴日志不泄漏凭据）
+		logf("joined room=%s created=%v again=%v state=%s pos=%.2f members=%d voice=%d tokenLen=%d",
+			room, created, again, state, pos, len(members), boolToInt(voiceOn), len(voiceToken))
+
 		a.mu.Lock()
 		a.roomCode = room
 		a.connState = "connected"
 		a.fileSent = false
+		a.voiceURL, a.voiceToken = voiceURL, voiceToken
 		name, size, dur := a.videoName, a.videoSize, a.videoDur
 		sc := a.sync
 		a.mu.Unlock()
@@ -775,6 +909,7 @@ func (a *App) onSyncEvent(ev SyncEvent) {
 		wailsruntime.EventsEmit(a.ctx, "room:joined", map[string]interface{}{
 			"room": room, "created": created, "state": state,
 			"position": pos, "members": members, "again": again,
+			"voiceUrl": voiceURL, "voiceToken": voiceToken,
 		})
 
 	case "state":

@@ -47,6 +47,11 @@ type Msg struct {
 	Size     int64        `json:"size,omitempty"`
 	Duration float64      `json:"duration,omitempty"`
 	Created  bool         `json:"created,omitempty"`
+
+	// v1.0 语音：服务端未配置 LIVEKIT_* 时这两个字段不会出现（omitempty），
+	// 客户端只解析透传，绝不因为字段缺失改变房间语义。
+	VoiceUrl   string `json:"voiceUrl,omitempty"`
+	VoiceToken string `json:"voiceToken,omitempty"`
 }
 
 // SyncEvent 是同步层推给界面的结构化事件。
@@ -77,6 +82,11 @@ type SyncClient struct {
 	closed       bool
 	reconnecting bool
 	retryCount   int
+
+	// v1.0 语音：最近一次 hello 下发的 LiveKit 接入信息（受 mu 保护）。
+	// 只做透传，不缓存不刷新不落盘 —— token 是 6h JWT，过期由同步层重连拿新的。
+	voiceURL   string
+	voiceToken string
 
 	// 上一次上报过的成员状态，避免每 5 秒刷一遍
 	lastMemberState string
@@ -261,21 +271,29 @@ func (c *SyncClient) handle(m Msg) {
 		c.members = m.Members
 		c.retryCount = 0
 		c.reconnecting = false
+		// 语音接入信息随 hello 一起下发：有则记下，没有则清空（重连到无语音房间要能感知）
+		c.voiceURL, c.voiceToken = m.VoiceUrl, m.VoiceToken
 		rate := c.rate
 		file, dur, size := c.lastFile, c.lastDur, c.lastSize
+		voiceOn := c.voiceURL != "" && c.voiceToken != ""
 		c.mu.Unlock()
+
+		// token 内容绝不进日志，只记长度，够排障且不泄漏。
+		logf("[voice] hello room=%s voice=%d tokenLen=%d", m.Room, boolToInt(voiceOn), len(m.VoiceToken))
 
 		// 重连后要重新上报片源信息，否则成员列表会丢时长
 		if !first && file != "" {
 			c.send(Msg{Type: "fileInfo", File: file, Size: size, Duration: dur})
 		}
 		c.emit("joined", map[string]interface{}{
-			"room":     m.Room,
-			"created":  m.Created,
-			"state":    m.State,
-			"position": c.targetPos(m.State, m.Position, m.AnchorMs, rate),
-			"members":  m.Members,
-			"again":    !first, // 重连回来的 hello，界面不要再弹"已加入房间"
+			"room":       m.Room,
+			"created":    m.Created,
+			"state":      m.State,
+			"position":   c.targetPos(m.State, m.Position, m.AnchorMs, rate),
+			"members":    m.Members,
+			"again":      !first, // 重连回来的 hello，界面不要再弹"已加入房间"
+			"voiceUrl":   m.VoiceUrl,
+			"voiceToken": m.VoiceToken,
 		})
 
 	case "sync":
@@ -377,6 +395,22 @@ func (c *SyncClient) Members() []MemberInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.members
+}
+
+// VoiceConfig 返回最近一次 hello 下发的语音接入信息（未配置语音时两者皆为空串）。
+// 语音层迟挂载时用它取当前值，避免"错过事件就永久无语音"。
+func (c *SyncClient) VoiceConfig() (url, token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.voiceURL, c.voiceToken
+}
+
+// boolToInt 只用于日志里的 voice=1/0。
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (c *SyncClient) isClosed() bool {

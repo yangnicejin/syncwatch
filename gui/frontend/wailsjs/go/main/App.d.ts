@@ -47,3 +47,5 @@ export function ToggleFullscreen():Promise<boolean>;
 export function TogglePlay():Promise<boolean>;
 
 export function Version():Promise<string>;
+
+export function VoiceConfig():Promise<Record<string, string>>;

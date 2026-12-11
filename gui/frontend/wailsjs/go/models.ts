@@ -4,6 +4,10 @@ export namespace main {
 	    server: string;
 	    name: string;
 	    lastVideo: string;
+	    voiceGainPct?: number;
+	    ducking?: boolean;
+	    micDeviceId?: string;
+	    speakerDeviceId?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new Config(source);
@@ -14,6 +18,10 @@ export namespace main {
 	        this.server = source["server"];
 	        this.name = source["name"];
 	        this.lastVideo = source["lastVideo"];
+	        this.voiceGainPct = source["voiceGainPct"];
+	        this.ducking = source["ducking"];
+	        this.micDeviceId = source["micDeviceId"];
+	        this.speakerDeviceId = source["speakerDeviceId"];
 	    }
 	}
 
