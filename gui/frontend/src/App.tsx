@@ -286,7 +286,9 @@ export default function App() {
         </label>
       </div>
 
-      {voice.caps.mic && (
+      {/* P2-1：麦克风下拉按**运行时能不能真采集**判断（voiceUiVisible().micDevice = 有语音 && micAvailable），
+          不是环境有没有 getUserMedia —— 只听不说时按 PRD §5.5“仅保留扬声器”。 */}
+      {vis.micDevice && (
         <label className="settings-row">
           <span className="settings-row-main">
             <span className="settings-row-title">麦克风</span>
@@ -305,7 +307,7 @@ export default function App() {
       )}
 
       {/* Q2：setSinkId 不存在时**整行不渲染**（隐藏而非置灰） */}
-      {voice.caps.speakerSelect && (
+      {vis.speakerDevice && (
         <label className="settings-row">
           <span className="settings-row-main">
             <span className="settings-row-title">扬声器</span>

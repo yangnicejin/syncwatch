@@ -94,7 +94,7 @@ cd server && go build -o syncwatch-server . && PORT=8995 ./syncwatch-server
 | 房间码 | 顶部显示，点一下复制 | 控制台彩色横幅 + 自动复制 |
 | 成员 / 片源 | 右侧成员面板，标出谁在缓冲、时长是否一致 | 控制台文字列表 |
 | 语音（v1.0） | 支持：麦克风、静音对方、对方语音音量、设备选择、说话时压低影片 | 不支持（命令行形态，无音频链路） |
-| 分发包 | `syncwatch-windows-gui-<版本>.zip`（Releases 里下载，或本地 `一起看-windows-v<版本>.zip`） | `syncwatch-windows-portable.zip` |
+| 分发包 | `syncwatch-windows-gui-<版本>.zip`（Releases 里下载，或本地 `gui\打包.bat` 生成同名文件） | `syncwatch-windows-portable.zip` |
 | 谁构建 | 本地打包后手动附到 Release | CI 打 tag 时自动构建 |
 
 #### 图形版（推荐）
@@ -107,7 +107,7 @@ cd gui
 powershell -ExecutionPolicy Bypass -File ..\windows\fetch-mpv.ps1   :: 准备播放内核（与命令行版共用同一份 mpv）
 echo 你的IP:8995 > server.txt                                       :: 预置地址，打包时会带上
 build.bat                                                           :: 等价 wails build -platform windows/amd64
-打包.bat                                                             :: 产出 dist\一起看-windows-v1.0.zip
+打包.bat                                                             :: 产出 dist\syncwatch-windows-gui-v1.0.zip
 ```
 
 解压后双击 `开始一起看.bat`。包内若带 `server.txt` 会自动读取；不带则首次打开点右上角齿轮填 `1.2.3.4:8995`，填完可点「测试连接」确认。
@@ -447,7 +447,7 @@ current = position + (now - anchor) * rate      // 仅在 playing 时累加
 |---|---|---|
 | 服务端二进制 | `cd server && go build -o syncwatch-server .` | 本地 / CI（linux amd64 + arm64） |
 | 图形版 exe | `gui\build.bat`（= `wails build -platform windows/amd64`） | **仅本地** |
-| 图形版 zip | `gui\打包.bat` → `dist\一起看-windows-v1.0.zip` | 本地构建；公开版手动附到 Release |
+| 图形版 zip | `gui\打包.bat` → `dist\syncwatch-windows-gui-v1.0.zip` | 本地构建；公开版手动附到 Release |
 | 控制台版 zip | `windows\build.bat` + `windows\打包.bat` | 本地 / CI |
 | Android APK | `android\build-apk.bat` → `dist\一起看-android-v1.0.apk` | 本地 / CI |
 | 线上部署 | `server\deploy.sh`（rsync + docker compose） | 仅本地 |
