@@ -171,6 +171,7 @@ type Member struct {
 	conn     *websocket.Conn
 	send     chan []byte
 	done     chan struct{}
+	writeMu  sync.Mutex // 文本、ping 与关闭前错误帧共用，禁止并发写 WebSocket
 	name     string
 	room     *Room
 	file     string
@@ -190,17 +191,21 @@ type Member struct {
 }
 
 type Room struct {
-	mu        sync.Mutex
-	code      string
-	password  string
-	state     string  // playing / paused
-	position  float64 // anchor 时刻的进度(秒)
-	anchor    time.Time
-	rate      float64
-	members   map[*Member]bool
-	lastSeek  time.Time
-	seekTimer *time.Timer
-	created   time.Time
+	mu       sync.Mutex
+	code     string
+	password string
+	state    string  // playing / paused
+	position float64 // anchor 时刻的进度(秒)
+	anchor   time.Time
+	rate     float64
+	members  map[*Member]bool
+	created  time.Time
+
+	// seek 使用真正的尾沿防抖：每次 seek 都替换定时任务，并记录最后操作者。
+	// seekSeq 让已经来不及 Stop 的旧回调失效，避免旧定时器广播新状态。
+	seekTimer    *time.Timer
+	seekSeq      uint64
+	seekOperator *Member
 	// 房间变空的时刻。空房不立即销毁——手机切后台、WiFi 抖动都会短暂断开，
 	// 立刻删房会让重连的客户端拿到一个全新房间（进度 0），表现为"跳回片头"。
 	emptySince time.Time
@@ -357,14 +362,12 @@ func (m *Member) writeLoop() {
 			if !ok {
 				return
 			}
-			m.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := m.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+			if err := m.writeMessage(websocket.TextMessage, data); err != nil {
 				m.close("write error")
 				return
 			}
 		case <-ping.C:
-			m.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := m.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			if err := m.writeMessage(websocket.PingMessage, nil); err != nil {
 				m.close("ping error")
 				return
 			}
@@ -380,6 +383,24 @@ func (m *Member) sendErr(typ, text string) {
 	}
 }
 
+// writeMessage 串行化所有 WebSocket 写操作。gorilla/websocket 只允许一个并发写者。
+func (m *Member) writeMessage(messageType int, data []byte) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return m.conn.WriteMessage(messageType, data)
+}
+
+// sendFatalErr 在关闭连接前同步写出致命错误。
+// 普通 sendErr 只把数据放进异步队列，readLoop 随即 return 时可能先关闭连接，
+// 导致客户端只看到 EOF 而看不到 joinError。
+func (m *Member) sendFatalErr(typ, text string) {
+	data, _ := json.Marshal(Msg{Type: typ, Error: text})
+	if err := m.writeMessage(websocket.TextMessage, data); err != nil {
+		log.Printf("send %s to %s failed: %v", typ, m.conn.RemoteAddr(), err)
+	}
+}
+
 func (m *Member) readLoop() {
 	defer m.close("read end")
 	m.conn.SetReadLimit(8 * 1024)
@@ -391,7 +412,7 @@ func (m *Member) readLoop() {
 
 	var joined bool
 	for {
-		_, data, err := m.conn.ReadMessage()
+		messageType, data, err := m.conn.ReadMessage()
 		if err != nil {
 			return
 		}
@@ -403,6 +424,11 @@ func (m *Member) readLoop() {
 		m.quota--
 		if m.quota < 0 {
 			m.sendErr("error", "rate limit exceeded")
+			continue
+		}
+
+		// 同步协议只接受 UTF-8 JSON 文本帧；同内容的二进制帧不能执行控制命令。
+		if messageType != websocket.TextMessage {
 			continue
 		}
 
@@ -418,7 +444,7 @@ func (m *Member) readLoop() {
 				continue
 			}
 			if err := m.handleJoin(msg); err != "" {
-				m.sendErr("joinError", err)
+				m.sendFatalErr("joinError", err)
 				return
 			}
 			joined = true
@@ -437,49 +463,42 @@ func (m *Member) readLoop() {
 		m.room.mu.Lock()
 		switch msg.Type {
 		case "play":
-			// 位置写进房间权威状态前必须过关：客户端可能因为读不到 time-pos
-			// 而报一个 0 或 NaN 上来，一旦落库，全房间就被拽到片头。
-			if p, ok := sanitizePos(msg.Position); ok {
-				m.room.position = p
-				m.room.anchor = time.Now()
-			} else {
-				log.Printf("[room %s] 丢弃异常位置 %v（play by %s）", m.room.code, msg.Position, m.name)
+			// 整条命令先校验再落库：非法 position 不得仍把房间切成 playing。
+			p, ok := sanitizePos(msg.Position)
+			if !ok {
+				log.Printf("[room %s] 丢弃异常 play 命令 position=%v by %s", m.room.code, msg.Position, m.name)
+				break
 			}
+			m.room.cancelSeekSyncLocked()
+			m.room.position = p
+			m.room.anchor = time.Now()
 			m.room.state = "playing"
 			if msg.Rate > 0 && msg.Rate < 8 {
 				m.room.rate = msg.Rate
 			}
 			m.state = "playing"
-			m.broadcastSyncLocked(m)
+			m.room.broadcastSyncLocked(m)
 		case "pause":
-			if p, ok := sanitizePos(msg.Position); ok {
-				m.room.position = p
-				m.room.anchor = time.Now()
-			} else {
-				log.Printf("[room %s] 丢弃异常位置 %v（pause by %s）", m.room.code, msg.Position, m.name)
+			// 与 play 一样，非法 position 必须整条忽略，不能改变状态或锚点。
+			p, ok := sanitizePos(msg.Position)
+			if !ok {
+				log.Printf("[room %s] 丢弃异常 pause 命令 position=%v by %s", m.room.code, msg.Position, m.name)
+				break
 			}
+			m.room.cancelSeekSyncLocked()
+			m.room.position = p
+			m.room.anchor = time.Now()
 			m.room.state = "paused"
 			m.state = "paused"
-			m.broadcastSyncLocked(m)
+			m.room.broadcastSyncLocked(m)
 		case "seek":
 			p, ok := sanitizePos(msg.Position)
 			if !ok {
 				log.Printf("[room %s] 丢弃异常位置 %v（seek by %s）", m.room.code, msg.Position, m.name)
 				break
 			}
-			// 防抖：120ms 窗口内只广播最后一次
-			m.room.position = p
-			m.room.anchor = time.Now()
-			m.state = m.room.state
-			debounced := time.Since(m.room.lastSeek) < SEEK_DEBOUNCE
-			m.room.lastSeek = time.Now()
-			if !debounced {
-				if m.room.seekTimer != nil {
-					m.room.seekTimer.Stop()
-				}
-				timer := time.AfterFunc(SEEK_DEBOUNCE, func() { m.emitSync(nil) })
-				m.room.seekTimer = timer
-			}
+			// 120ms 尾沿防抖：只广播最后一次，并保留最后操作者身份。
+			m.room.applySeekLocked(m, p)
 		case "heartbeat":
 			m.lastHB = time.Now()
 			// 心跳位置只用于漂移判定，脏数据同样要挡：否则一个 0 会让服务端
@@ -503,8 +522,15 @@ func (m *Member) readLoop() {
 				continue
 			}
 		case "fileInfo":
-			m.file = msg.File
-			m.duration = msg.Duration
+			// 新文件名会重置旧时长；同一文件的 0/非法时长只是"尚未读出"，
+			// 不得覆盖已经向其他成员展示的有效时长。
+			if msg.File != "" && msg.File != m.file {
+				m.file = msg.File
+				m.duration = 0
+			}
+			if msg.Duration > 0 && !math.IsNaN(msg.Duration) && !math.IsInf(msg.Duration, 0) {
+				m.duration = msg.Duration
+			}
 			members := m.room.memberInfos()
 			m.room.mu.Unlock()
 			m.room.broadcast(nil, Msg{Type: "members", Members: members})
@@ -587,20 +613,51 @@ func (m *Member) handleJoin(msg Msg) string {
 	return ""
 }
 
-// 广播 sync（需持有 room.mu，operator 为发起者）
-func (m *Member) broadcastSyncLocked(operator *Member) {
-	state, pos, anchor, rate := m.room.snapshot()
-	m.room.broadcast(operator, Msg{Type: "sync", State: state, Position: pos, AnchorMs: anchor, Rate: rate, Operator: m.name})
+// 广播 sync（需持有 room.mu，operator 为发起者）。
+func (r *Room) broadcastSyncLocked(operator *Member) {
+	operatorName := ""
+	if operator != nil {
+		operatorName = operator.name
+	}
+	state, pos, anchor, rate := r.snapshot()
+	r.broadcast(operator, Msg{Type: "sync", State: state, Position: pos, AnchorMs: anchor, Rate: rate, Operator: operatorName})
 }
 
-// 定时器回调用（自动加锁）
-func (m *Member) emitSync(operator *Member) {
-	if m.room == nil {
+// cancelSeekSyncLocked 取消尚未发出的 seek 广播；后续 play/pause 已包含最新完整状态。
+func (r *Room) cancelSeekSyncLocked() {
+	r.seekSeq++
+	if r.seekTimer != nil {
+		r.seekTimer.Stop()
+		r.seekTimer = nil
+	}
+	r.seekOperator = nil
+}
+
+// applySeekLocked 更新权威位置并重置尾沿定时器（需持有 room.mu）。
+func (r *Room) applySeekLocked(operator *Member, position float64) {
+	r.position = position
+	r.anchor = time.Now()
+	operator.state = r.state
+	r.seekOperator = operator
+	r.seekSeq++
+	seq := r.seekSeq
+	if r.seekTimer != nil {
+		r.seekTimer.Stop()
+	}
+	r.seekTimer = time.AfterFunc(SEEK_DEBOUNCE, func() { r.emitSeekSync(seq) })
+}
+
+// emitSeekSync 只执行最新一代定时器，广播最后位置和最后操作者。
+func (r *Room) emitSeekSync(seq uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if seq != r.seekSeq {
 		return
 	}
-	m.room.mu.Lock()
-	m.broadcastSyncLocked(nil)
-	m.room.mu.Unlock()
+	r.seekTimer = nil
+	operator := r.seekOperator
+	r.seekOperator = nil
+	r.broadcastSyncLocked(operator)
 }
 
 // 漂移检测：偏差 > DRIFT_HARD 时只纠正该成员。

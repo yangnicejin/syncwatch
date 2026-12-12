@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -290,6 +291,7 @@ func (c *SyncClient) handle(m Msg) {
 			"created":    m.Created,
 			"state":      m.State,
 			"position":   c.targetPos(m.State, m.Position, m.AnchorMs, rate),
+			"rate":       rate,
 			"members":    m.Members,
 			"again":      !first, // 重连回来的 hello，界面不要再弹"已加入房间"
 			"voiceUrl":   m.VoiceUrl,
@@ -308,11 +310,13 @@ func (c *SyncClient) handle(m Msg) {
 		pos := c.targetPos(m.State, m.Position, m.AnchorMs, c.rate)
 		op := m.Operator
 		state := m.State
+		rate := c.rate
 		c.mu.Unlock()
 
 		c.emit("state", map[string]interface{}{
 			"state":    state,
 			"position": pos,
+			"rate":     rate,
 			"operator": op,
 			"reason":   "sync",
 		})
@@ -323,10 +327,12 @@ func (c *SyncClient) handle(m Msg) {
 		c.anchorPos = m.Position
 		c.anchorMs = time.Now().UnixMilli()
 		state := c.roomState
+		rate := c.rate
 		c.mu.Unlock()
 		c.emit("state", map[string]interface{}{
 			"state":    state,
 			"position": m.Position,
+			"rate":     rate,
 			"operator": m.Operator,
 			"reason":   "forceSeek",
 		})
@@ -480,11 +486,21 @@ func (c *SyncClient) ReportMemberState(state string) {
 	c.send(Msg{Type: "memberState", State: state})
 }
 
-func (c *SyncClient) SetFileInfo(name string, size int64, dur float64) {
+// SetFileInfo 只缓存并发送完整有效的片源信息。
+// duration=0 通常只表示 mpv 尚未完成解析，不能覆盖已知时长，也不能让上层
+// 把 fileSent 标成 true。返回是否已实际写入当前 WebSocket。
+func (c *SyncClient) SetFileInfo(name string, size int64, dur float64) bool {
+	if name == "" || dur <= 0 || math.IsNaN(dur) || math.IsInf(dur, 0) {
+		return false
+	}
 	c.mu.Lock()
 	c.lastFile, c.lastDur, c.lastSize = name, dur, size
 	c.mu.Unlock()
-	c.send(Msg{Type: "fileInfo", File: name, Size: size, Duration: dur})
+	if err := c.send(Msg{Type: "fileInfo", File: name, Size: size, Duration: dur}); err != nil {
+		logf("fileInfo 发送失败: %v", err)
+		return false
+	}
+	return true
 }
 
 func (c *SyncClient) SetRate(rate float64) {
@@ -512,6 +528,7 @@ func (c *SyncClient) heartbeatLoop() {
 		case <-t.C:
 			c.mu.Lock()
 			done := c.helloDone
+			rate := c.rate
 			c.mu.Unlock()
 			if !done {
 				continue
@@ -524,7 +541,10 @@ func (c *SyncClient) heartbeatLoop() {
 			if !ok {
 				continue // 取不到位置就不发，绝不用 0 冒充
 			}
-			c.send(Msg{Type: "heartbeat", Position: pos, Rate: 1.0})
+			if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+				rate = 1.0
+			}
+			c.send(Msg{Type: "heartbeat", Position: pos, Rate: rate})
 		}
 	}
 }

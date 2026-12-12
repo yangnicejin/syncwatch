@@ -66,6 +66,17 @@ type MpvClient struct {
 	nextID  int
 	pending map[int]chan json.RawMessage
 	pendMu  sync.Mutex
+	events  chan mpvEvent // 事件处理与响应读取解耦，避免在 readLoop 内查询 mpv 时自等待
+}
+
+type mpvEvent struct {
+	Event        string          `json:"event"`
+	ID           int             `json:"id"`
+	Name         string          `json:"name"`
+	Data         json.RawMessage `json:"data"`
+	RequestID    int             `json:"request_id"`
+	Error        string          `json:"error"`
+	PlaybackTime float64         `json:"playback-time"`
 }
 
 func dialMpv(pipe string) (*MpvClient, error) {
@@ -74,7 +85,8 @@ func dialMpv(pipe string) (*MpvClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &MpvClient{conn: conn, pending: map[int]chan json.RawMessage{}}
+	c := &MpvClient{conn: conn, pending: map[int]chan json.RawMessage{}, events: make(chan mpvEvent, 64)}
+	go c.eventLoop()
 	go c.readLoop()
 	return c, nil
 }
@@ -83,24 +95,14 @@ func (c *MpvClient) readLoop() {
 	sc := bufio.NewScanner(c.conn)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		var ev struct {
-			Event        string          `json:"event"`
-			ID           int             `json:"id"`
-			Name         string          `json:"name"`
-			Data         json.RawMessage `json:"data"`
-			RequestID    int             `json:"request_id"`
-			Error        string          `json:"error"`
-			PlaybackTime float64         `json:"playback-time"`
-		}
+		var ev mpvEvent
 		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
 			continue
 		}
-		if ev.Event == "property-change" {
-			handlePropertyChange(ev.ID, ev.Name, ev.Data)
-			continue
-		}
-		if ev.Event == "seek" {
-			handleMpvSeekEvent(ev.PlaybackTime)
+		if ev.Event == "property-change" || ev.Event == "seek" {
+			// 事件处理可能调用 get/getBool 查询 mpv；必须让 readLoop 继续读取，
+			// 否则查询响应只能等待当前处理返回，形成两秒超时并丢掉首次播放事件。
+			c.events <- ev
 			continue
 		}
 		if ev.Event == "end-file" {
@@ -120,6 +122,18 @@ func (c *MpvClient) readLoop() {
 		}
 	}
 	log.Println(dim("[mpv]") + " IPC 断开")
+}
+
+// eventLoop 串行处理 mpv 事件，保持事件顺序；readLoop 同时继续分发查询响应。
+func (c *MpvClient) eventLoop() {
+	for ev := range c.events {
+		switch ev.Event {
+		case "property-change":
+			handlePropertyChange(ev.ID, ev.Name, ev.Data)
+		case "seek":
+			handleMpvSeekEvent(ev.PlaybackTime)
+		}
+	}
 }
 
 func (c *MpvClient) cmd(args ...interface{}) error {
@@ -237,6 +251,10 @@ var (
 	// 最近一次可信的播放位置。取不到当前值时就报它，绝不报 0。
 	lastGoodPos atomic.Value // float64
 
+	// 最近一次由 mpv 查询或 speed 属性事件确认的有效倍速。
+	// 播放事件与 speed 查询竞争时，不能再把查询失败伪报为 1.0。
+	lastGoodRate atomic.Value // float64
+
 	// 我们自己下发的 seek 的抑制窗口。mpv 一次 seek 会连发多个 seek 事件
 	// （实测还会带一个 playback-time=0 的中间态），所以只能用"整段忽略"，
 	// 单个标记匹配堵不住——放过去就是把全房间拉回片头。
@@ -303,12 +321,14 @@ func handlePropertyChange(id int, name string, data json.RawMessage) {
 		} else {
 			roomState.Store("playing")
 			log.Printf("%s 你播放了 @%.1fs", cyan("[本地]"), pos)
-			rate, rok := mpv.getFloatOK("speed")
-			if !rok || rate <= 0 {
-				rate = 1.0
-			}
-			sendMsg(Msg{Type: "play", Position: pos, Rate: rate})
+			sendMsg(Msg{Type: "play", Position: pos, Rate: rateOrLast()})
 			reportMemberState("playing")
+		}
+	case "speed":
+		// speed 事件代表 mpv 已实际接受的倍速，优先缓存这个可信值。
+		var rate float64
+		if json.Unmarshal(data, &rate) == nil && validPlaybackRate(rate) {
+			lastGoodRate.Store(rate)
 		}
 	case "paused-for-cache":
 		var p bool
@@ -452,6 +472,26 @@ func posOrLast() (float64, bool) {
 		return v, true
 	}
 	return 0, false
+}
+
+func validPlaybackRate(rate float64) bool {
+	return rate > 0 && rate < 8 && !math.IsNaN(rate) && !math.IsInf(rate, 0)
+}
+
+// rateOrLast 返回可以安全上报的倍速。
+// 优先读取 mpv 当前值；读取竞争/失败时使用最近一次实际观测到的有效值；
+// 只有启动后从未获得任何可信倍速时才使用协议默认值 1.0。
+func rateOrLast() float64 {
+	if rate, ok := mpv.getFloatOK("speed"); ok && validPlaybackRate(rate) {
+		lastGoodRate.Store(rate)
+		return rate
+	}
+	if rate, ok := lastGoodRate.Load().(float64); ok && validPlaybackRate(rate) {
+		log.Printf("%s 读取 mpv 当前倍速失败，使用最近可信倍速 %.2f", yellow("[警告]"), rate)
+		return rate
+	}
+	log.Printf("%s 尚无可用倍速，本次使用协议默认值 1.00", yellow("[警告]"))
+	return 1.0
 }
 
 // ---------- WebSocket 读循环 ----------
@@ -732,6 +772,7 @@ func main() {
 	}
 	mpv.cmd("observe_property", 1, "pause")
 	mpv.cmd("observe_property", 2, "paused-for-cache")
+	mpv.cmd("observe_property", 3, "speed")
 	log.Println(green("[mpv]") + " 已接管播放器")
 
 	// 3. 连接服务器
@@ -757,10 +798,7 @@ func main() {
 				// 位置不可信时宁可不发，也不要发一个 0 让服务端判成"漂移"
 				continue
 			}
-			rate, rok := mpv.getFloatOK("speed")
-			if !rok || rate <= 0 {
-				rate = 1.0
-			}
+			rate := rateOrLast()
 			paused := mpv.isPaused()
 			sendMsg(Msg{Type: "heartbeat", Position: pos, Rate: rate})
 			st := "paused"

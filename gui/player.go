@@ -51,19 +51,31 @@ type Player struct {
 	nextID  int
 	pending map[int]chan json.RawMessage
 
-	dbg      atomic.Int32
-	pipe     string
-	exited   chan struct{}
-	onEvent  func(name string, value interface{})
-	onExited func()
+	dbg        atomic.Int32
+	pipe       string
+	exited     chan struct{}
+	onEvent    func(name string, value interface{})
+	onExited   func()
+	events     chan playerEvent
+	stopEvents chan struct{}
+	stopOnce   sync.Once
+}
+
+type playerEvent struct {
+	Event     string          `json:"event"`
+	Name      string          `json:"name"`
+	Data      json.RawMessage `json:"data"`
+	RequestID int             `json:"request_id"`
 }
 
 func newPlayer(onEvent func(string, interface{}), onExited func()) *Player {
 	return &Player{
-		pending:  map[int]chan json.RawMessage{},
-		exited:   make(chan struct{}),
-		onEvent:  onEvent,
-		onExited: onExited,
+		pending:    map[int]chan json.RawMessage{},
+		exited:     make(chan struct{}),
+		onEvent:    onEvent,
+		onExited:   onExited,
+		events:     make(chan playerEvent, 64),
+		stopEvents: make(chan struct{}),
 	}
 }
 
@@ -131,6 +143,7 @@ func (p *Player) Start(mpvPath, videoPath string, hostHWND uintptr) error {
 	}
 	p.conn = conn
 
+	go p.eventLoop()
 	go p.readLoop()
 	go func() {
 		cmd.Wait()
@@ -172,12 +185,7 @@ func (p *Player) readLoop() {
 	sc := bufio.NewScanner(p.conn)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		var ev struct {
-			Event     string          `json:"event"`
-			Name      string          `json:"name"`
-			Data      json.RawMessage `json:"data"`
-			RequestID int             `json:"request_id"`
-		}
+		var ev playerEvent
 		if n := p.dbg.Add(1); n <= 30 {
 			logf("RAW[%d]: %s", n, string(sc.Bytes()))
 		}
@@ -191,17 +199,12 @@ func (p *Player) readLoop() {
 			}
 		}
 		if ev.Event == "property-change" && p.onEvent != nil {
-			switch ev.Name {
-			case "time-pos", "duration", "speed", "volume":
-				var f float64
-				if json.Unmarshal(ev.Data, &f) == nil {
-					p.onEvent(ev.Name, f)
-				}
-			case "pause", "eof-reached":
-				var b bool
-				if json.Unmarshal(ev.Data, &b) == nil {
-					p.onEvent(ev.Name, b)
-				}
+			// 回调可能查询 Position/IsPaused；readLoop 必须继续分发查询响应，
+			// 否则回调自等待两秒，过期事件还可能被误判成新的本地操作。
+			select {
+			case p.events <- ev:
+			case <-p.stopEvents:
+				return
 			}
 			continue
 		}
@@ -215,6 +218,36 @@ func (p *Player) readLoop() {
 			if ok {
 				ch <- ev.Data
 			}
+		}
+	}
+}
+
+// eventLoop 串行处理播放器属性事件，保持顺序，同时不阻塞 readLoop 的响应分发。
+func (p *Player) eventLoop() {
+	for {
+		select {
+		case ev := <-p.events:
+			p.handleEvent(ev)
+		case <-p.stopEvents:
+			return
+		}
+	}
+}
+
+func (p *Player) handleEvent(ev playerEvent) {
+	if p.onEvent == nil {
+		return
+	}
+	switch ev.Name {
+	case "time-pos", "duration", "speed", "volume":
+		var f float64
+		if json.Unmarshal(ev.Data, &f) == nil {
+			p.onEvent(ev.Name, f)
+		}
+	case "pause", "eof-reached":
+		var b bool
+		if json.Unmarshal(ev.Data, &b) == nil {
+			p.onEvent(ev.Name, b)
 		}
 	}
 }
@@ -315,6 +348,7 @@ func (p *Player) kill() {
 
 // Close 关闭 IPC 并结束 mpv 进程，确保不残留。
 func (p *Player) Close() {
+	p.stopOnce.Do(func() { close(p.stopEvents) })
 	if p.conn != nil {
 		p.conn.Close()
 		p.conn = nil

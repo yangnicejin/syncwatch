@@ -546,6 +546,7 @@ func (a *App) LoadVideo(path string) (map[string]interface{}, error) {
 	a.lastPos, a.lastDur, a.isPaused = 0, 0, true
 	a.videoName = filepath.Base(path)
 	a.videoSize = st.Size()
+	a.videoDur = 0 // 换片后等待新 mpv 的 duration 事件，不能复用上一部影片的时长
 	a.fileSent = false
 	a.mu.Unlock()
 
@@ -877,6 +878,7 @@ func (a *App) onSyncEvent(ev SyncEvent) {
 		created, _ := d["created"].(bool)
 		state, _ := d["state"].(string)
 		pos, _ := d["position"].(float64)
+		rate, _ := d["rate"].(float64)
 		members, _ := d["members"].([]MemberInfo)
 		again, _ := d["again"].(bool)
 		voiceURL, _ := d["voiceUrl"].(string)
@@ -896,19 +898,14 @@ func (a *App) onSyncEvent(ev SyncEvent) {
 		sc := a.sync
 		a.mu.Unlock()
 
-		a.applyRemote(state, pos)
+		a.applyRemote(state, pos, rate)
 
-		// 进房后上报片源，供成员列表显示时长一致性
-		if sc != nil {
-			sc.SetFileInfo(name, size, dur)
-			a.mu.Lock()
-			a.fileSent = true
-			a.mu.Unlock()
-		}
+		// 只有完整有效的片源信息才发送并标记完成；duration=0 时等待 mpv 事件补发。
+		a.trySendFileInfo(sc, name, size, dur)
 
 		wailsruntime.EventsEmit(a.ctx, "room:joined", map[string]interface{}{
 			"room": room, "created": created, "state": state,
-			"position": pos, "members": members, "again": again,
+			"position": pos, "rate": rate, "members": members, "again": again,
 			"voiceUrl": voiceURL, "voiceToken": voiceToken,
 		})
 
@@ -916,11 +913,12 @@ func (a *App) onSyncEvent(ev SyncEvent) {
 		d, _ := ev.Data.(map[string]interface{})
 		state, _ := d["state"].(string)
 		pos, _ := d["position"].(float64)
+		rate, _ := d["rate"].(float64)
 		op, _ := d["operator"].(string)
 		reason, _ := d["reason"].(string)
-		a.applyRemote(state, pos)
+		a.applyRemote(state, pos, rate)
 		wailsruntime.EventsEmit(a.ctx, "room:state", map[string]interface{}{
-			"state": state, "position": pos, "operator": op, "reason": reason,
+			"state": state, "position": pos, "rate": rate, "operator": op, "reason": reason,
 		})
 
 	case "members":
@@ -952,7 +950,10 @@ func (a *App) onSyncEvent(ev SyncEvent) {
 
 // applyRemote 把服务器状态落到本地播放器。
 // 状态切换时严格（0.5s），纯位置同步时宽松（1.5s），避免播放中频繁打断。
-func (a *App) applyRemote(state string, pos float64) {
+func (a *App) applyRemote(state string, pos, rate float64) {
+	if !validRemoteRate(rate) {
+		rate = 1.0
+	}
 	a.mu.Lock()
 	p := a.player
 	prev := a.roomState
@@ -972,6 +973,10 @@ func (a *App) applyRemote(state string, pos float64) {
 		logf("applyRemote seek %.2f -> %.2f (cur=%.2f thr=%.1f state=%s)", cur, pos, cur, threshold, state)
 		p.Seek(pos)
 	}
+	// 倍速与位置、暂停状态同属一份权威同步状态；暂停时设置可让下次播放沿用。
+	if err := p.SetRate(rate); err != nil {
+		logf("applyRemote 设置倍速 %.2f 失败: %v", rate, err)
+	}
 	if state == "playing" {
 		p.Play()
 	} else {
@@ -981,6 +986,23 @@ func (a *App) applyRemote(state string, pos float64) {
 	if sc != nil {
 		sc.ReportMemberState(state)
 	}
+}
+
+func validRemoteRate(rate float64) bool {
+	return rate > 0 && rate < 8 && !math.IsNaN(rate) && !math.IsInf(rate, 0)
+}
+
+// trySendFileInfo 只有 WebSocket 实际写入成功后才设置 fileSent。
+// 无效时长或发送失败都会保留 false，使后续 duration/重连路径仍能补发。
+func (a *App) trySendFileInfo(sc *SyncClient, name string, size int64, dur float64) {
+	if sc == nil || !sc.SetFileInfo(name, size, dur) {
+		return
+	}
+	a.mu.Lock()
+	if a.sync == sc {
+		a.fileSent = true
+	}
+	a.mu.Unlock()
 }
 
 // onPlayerEvent 处理 mpv 属性变化；本地操作在这里上报，回声在这里被过滤。
@@ -1002,10 +1024,7 @@ func (a *App) onPlayerEvent(name string, v interface{}) {
 			vname, vsize := a.videoName, a.videoSize
 			a.mu.Unlock()
 			if sc != nil && !sent {
-				sc.SetFileInfo(vname, vsize, f)
-				a.mu.Lock()
-				a.fileSent = true
-				a.mu.Unlock()
+				a.trySendFileInfo(sc, vname, vsize, f)
 			}
 		}
 	case "volume":
