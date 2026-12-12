@@ -21,7 +21,7 @@ import (
 )
 
 // AppVersion 显示在设置面板底部；发版时与 打包.bat 的文件名一起改。
-const AppVersion = "v1.0.0"
+const AppVersion = "v1.0.1"
 
 // App 是暴露给前端的方法集合。
 // 前端不拼协议消息、不直接操作 mpv，所有动作都从这里进。
