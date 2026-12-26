@@ -82,33 +82,36 @@ func printHeader() {
 	fmt.Println(cyan(line))
 }
 
-// printStep 带序号和颜色的输入提示，让四步输入看起来是一套流程。
-// sub 是标签下方的补充说明，必须打在 ">" 之前，否则会被输入箭头挤到后面去。
+// printStep 带序号和颜色的输入提示，让输入流程看起来是一套。
+// 注意：选项行必须在提示之前打印（不要把 ">" 打在这里再自己补问），
+// 否则选项文字会被输入箭头挤到后面去。
 func printStep(no, total int, label, sub string) {
 	fmt.Printf("\n%s %s\n", dim(fmt.Sprintf("[%d/%d]", no, total)), bold(label))
 	if sub != "" {
 		fmt.Println(dim("       " + sub))
 	}
-	fmt.Printf("%s ", cyan(">"))
 }
 
 // printRoomBanner 房间码横幅——整个程序最重要的信息，必须一眼看到。
 //
-// requested 是用户启动时填的房间码（空表示他本来就想新建房间）。
-// 填了码却仍然新建房间，说明那个房间不存在或已解散，必须点破，
-// 否则他会以为进了朋友的房间，结果两人各看各的。
-func printRoomBanner(code string, created bool, requested string) {
+// requested 是用户本次填写的房间名（创建房间时为空表示随机码，加入时为用户输入）。
+// action 是发 join 时带的动作：
+//   - 显式 "join" 却拿到 created=true：只可能是服务端房间已被回收、兼容语义新建了房间；
+//     点破它，避免用户以为进了朋友的房间（两人各看各的）。
+//   - "create" 失败（房间已存在等）时服务端回 joinError，不会走到这里。
+//   - 重连后不会再调用本函数（wsReadLoop 只在首次 hello 时打印）。
+func printRoomBanner(code string, created bool, requested string, action RoomAction) {
 	line := strings.Repeat("-", 50)
 	fmt.Println()
 	if created {
 		fmt.Println(yellow(line))
 		fmt.Println(yellow("  已创建新房间，你就是房主"))
 		fmt.Printf("  房间码：%s\n", bold(yellow("  "+code+"  ")))
-		if requested != "" && !strings.EqualFold(requested, code) {
+		if action == ActionJoin && requested != "" && !strings.EqualFold(requested, code) {
 			fmt.Println(red(line))
-			fmt.Printf("%s 你输入的房间码 %s 不存在或已解散，\n", red("[注意]"), bold(requested))
+			fmt.Printf("%s 你输入的房间名 %s 不存在或已解散，\n", red("[注意]"), bold(requested))
 			fmt.Println(red("        所以新建了一个房间，并没有进到朋友的房间！"))
-			fmt.Println(red("        请核对朋友发来的房间码后重新启动。"))
+			fmt.Println(red("        请核对朋友发来的房间名后重新启动。"))
 		} else {
 			fmt.Println(dim("  把房间码发给朋友，对方填入后即可和你一起看"))
 		}
@@ -131,4 +134,63 @@ func printQuit() {
 	fmt.Println(dim("  已退出房间，感谢使用。下回见。"))
 	fmt.Println(dim(strings.Repeat("-", 50)))
 	fmt.Println()
+}
+
+// printMemberList 打印成员列表（Issue #18）：房主徽标 + 每位成员的片源一致性状态。
+// fileMatch: "ok" → 一致（绿）、"mismatch" → 不一致（红）、其它 → 待校验（黄）。
+func printMemberList(ms []MemberInfo, verifyMode string) {
+	if len(ms) == 0 {
+		return
+	}
+	modeText := "严格校验"
+	if strings.EqualFold(verifyMode, "lenient") {
+		modeText = "仅校验时长"
+	}
+	fmt.Printf("%s 校验模式：%s\n", cyan("[校验]"), bold(modeText))
+	for _, m := range ms {
+		badge := ""
+		if m.IsHost {
+			badge = yellow("[房主]")
+		}
+		match := fileMatchLabel(m.FileMatch)
+		colored := match
+		switch m.FileMatch {
+		case "ok":
+			colored = green(match)
+		case "mismatch":
+			colored = red(match)
+		default:
+			colored = yellow(match)
+		}
+		fmt.Printf("  - %s %s 状态:%s 片源:%s\n", bold(m.Name), badge, m.State, colored)
+	}
+}
+
+// printRuntimeCommandsHint 运行期可用的 stdin 指令提示（进房后打印一次）。
+func printRuntimeCommandsHint() {
+	fmt.Println(dim("  运行中可在本窗口输入："))
+	fmt.Println(dim("    switch <视频路径>        房内换片（不离开房间、不断语音；路径带空格时用双引号）"))
+	fmt.Println(dim("    mode strict | lenient    切换片源校验模式（仅房主）"))
+}
+
+// printSwitchVideoNotice 房内有人换片后的醒目提示（紫框）：暂停并定位到 0，请用户选择对应视频。
+func printSwitchVideoNotice(detail string) {
+	line := strings.Repeat("=", 50)
+	fmt.Println()
+	fmt.Println(magenta(line))
+	fmt.Println(magenta("  [换片] " + detail))
+	fmt.Println(magenta("  房间已暂停并回到片头；房间连接与语音保持不变。"))
+	fmt.Println(magenta("  示例：switch \"D:\\movies\\ep 02.mkv\""))
+	fmt.Println(magenta(line))
+	fmt.Println()
+}
+
+// printFileMismatchWarning 在房间级片源校验未通过时打印醒目警告（红框 + 成员 + 模式）。
+func printFileMismatchWarning(detail string) {
+	line := strings.Repeat("!", 50)
+	fmt.Println()
+	fmt.Println(red(line))
+	fmt.Println(red("  [片源不一致] " + detail))
+	fmt.Println(red("  所有在线成员的片源校验通过后才能播放（请房主确认模式或换片源）。"))
+	fmt.Println(red(line))
 }

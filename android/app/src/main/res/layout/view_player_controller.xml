@@ -8,6 +8,62 @@
         android:layout_gravity="top"
         android:background="@drawable/scrim_top" />
 
+    <!-- Issue #18：片源不一致拦截横幅。
+         放在控制器根布局里、位于控制层的显隐容器之外，因此在竖屏 / 全屏 / 控制层自动隐藏 /
+         锁屏时都始终可见（继承父容器的 VISIBLE）。 -->
+    <LinearLayout
+        android:id="@+id/fileMismatchBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="8dp"
+        android:layout_marginEnd="12dp"
+        android:background="@drawable/bg_error"
+        android:clickable="true"
+        android:focusable="true"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingTop="8dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="8dp"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:text="⚠"
+            android:textColor="@color/error"
+            android:textSize="16sp" />
+
+        <TextView
+            android:id="@+id/fileMismatchBannerText"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:lineSpacingExtra="2dp"
+            android:text="片源不一致，已暂停播放"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnFileMismatchChange"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_btn_secondary"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/file_mismatch_banner_action"
+            android:textColor="@color/brand_light"
+            android:textSize="12sp" />
+    </LinearLayout>
+
     <LinearLayout
         android:id="@+id/controllerTopBar"
         android:layout_width="match_parent"
@@ -49,6 +105,22 @@
             android:textColor="@color/text_primary"
             android:textSize="13sp"
             android:visibility="gone" />
+
+        <!-- Issue #16：房内换片入口。不离开房间、不断开语音，房间重置为 paused @ 0 并通知其他成员重选。 -->
+        <TextView
+            android:id="@+id/btnControllerSwitchVideo"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:layout_marginEnd="4dp"
+            android:background="@drawable/bg_btn_secondary"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/action_switch_video"
+            android:textColor="@color/brand_light"
+            android:textSize="12sp" />
 
         <TextView
             android:id="@+id/controllerRoomBadge"

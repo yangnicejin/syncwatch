@@ -48,6 +48,30 @@ type App struct {
 	videoName string
 	videoSize int64
 	videoDur  float64
+	videoHash string // Issue #18：本地片源 Quick Hash（LoadVideo 时算好，随 fileInfo 上送）
+
+	// Issue #18：房间级校验信息（来自 hello / members），供双拦截与界面展示。
+	// 一旦房间有参考片源（refHash != "" || refDuration > 0），只要任一在线成员
+	// fileMatch != "ok"，本地就不允许起播 / 不允许跟随远端播放。
+	verifyHost  string
+	verifyMode  string
+	refFile     string
+	refSize     int64
+	refDuration float64
+	refHash     string
+	roomMembers []MemberInfo
+	selfName    string // 本次连接使用的昵称（识别"自己"那一行 <-> 房主）
+
+	// Issue #16 房内换片：房间片源世代与最近一次切换者（来自 joined / members 事件）。
+	// 决定"用户选片时发 switchVideo 还是 fileInfo"（见 shouldInitiateSwitchLocked）。
+	// fileInfoPending 表示最近一次上报（switchVideo 或 fileInfo）只带了 duration=0
+	// 这类不完整信息，等 mpv 读出真实时长后必须再补发一次 fileInfo（即使 fileSent 已为 true）。
+	videoEpoch      int
+	refSwitcher     string
+	fileInfoPending bool
+	// switchToken 最近一次 switchVideoPath 的换片身份（路径 + 当前世代），用于过滤
+	// 换片后旧片残留 duration 事件（不匹配的 duration 只更新时长，不触发 fileInfo 上报）。
+	switchToken *activeSwitchToken
 
 	// v1.0 语音：最近一次 hello 透传下来的 LiveKit 接入信息（受 mu 保护）。
 	// 只是转交给前端的凭据，不做任何本地校验/落盘。
@@ -57,6 +81,27 @@ type App struct {
 	// quitting 表示"用户确实要退出进程"（托盘菜单「退出程序」）。
 	// 只有它为 true 时 beforeClose 才放行，否则关窗一律隐藏到托盘继续运行（issue #10）。
 	quitting bool
+
+	// joinAction 是本次进房意图（create / join，Issue #17），用于把服务端的 joinError
+	// 翻译成对用户友好的提示（房间已存在 / 房间不存在 / 房间名非法…）。
+	joinAction string
+
+	// emit 是界面事件的统一出口（Issue #18）：生产环境为 wailsruntime.EventsEmit，
+	// 测试里可替换成捕获替身。Wails 的 runtime 在没有生命周期 ctx 时会 log.Fatalf，
+	// 统一出口让校验/拦截逻辑的纯逻辑测试不必伪造 Wails 上下文。
+	emit func(event string, data ...interface{})
+}
+
+// emitEvent 向界面推送一条事件：未注入替身时走 Wails runtime；ctx 为空（单元测试）时丢弃。
+func (a *App) emitEvent(name string, data ...interface{}) {
+	if a.emit != nil {
+		a.emit(name, data...)
+		return
+	}
+	if a.ctx == nil {
+		return
+	}
+	wailsruntime.EventsEmit(a.ctx, name, data...)
 }
 
 // 配置缺省值。单独列成常量，normalizeConfig 与测试都用它，避免散落数字。
@@ -486,11 +531,11 @@ func (a *App) SetVideoRect(x, y, w, h, vw, vh float64) {
 		hwnd := a.hostHWND
 		a.mu.Unlock()
 		if hwnd == 0 {
-			wailsruntime.EventsEmit(a.ctx, "host:error", "创建播放器宿主窗口失败")
+			a.emitEvent("host:error", "创建播放器宿主窗口失败")
 			return
 		}
 		logf("创建 mpv 宿主: hwnd=%d rect=(%d,%d) %dx%d", hwnd, px, py, pw, ph)
-		wailsruntime.EventsEmit(a.ctx, "host:hostready", nil)
+		a.emitEvent("host:hostready", nil)
 		return
 	}
 	host := a.hostHWND
@@ -708,11 +753,21 @@ func (a *App) LoadVideo(path string) (map[string]interface{}, error) {
 
 	p := newPlayer(
 		func(name string, v interface{}) { a.onPlayerEvent(name, v) },
-		func() { wailsruntime.EventsEmit(a.ctx, "player:exited", nil) },
+		func() { a.emitEvent("player:exited", nil) },
 	)
 	if err := p.Start(mpv, path, host); err != nil {
 		logf("Player.Start 失败: %v", err)
 		return nil, err
+	}
+
+	// Issue #18：Quick Hash 只采样 3×64KiB（小文件整读），毫秒级完成，
+	// 放在 mpv 启动之后、发布新 player 之前算好，随 fileInfo 一起上送。
+	// 哈希失败不影响播放：留空哈希等价于"未上报"，严格模式下服务端会判 mismatch 并拦住起播。
+	hashStart := time.Now()
+	videoHash, hashSize, hashErr := computeQuickHash(path)
+	if hashErr != nil {
+		logf("QuickHash 失败（将不上报哈希）: %v", hashErr)
+		videoHash = ""
 	}
 
 	a.mu.Lock()
@@ -720,20 +775,213 @@ func (a *App) LoadVideo(path string) (map[string]interface{}, error) {
 	a.lastPos, a.lastDur, a.isPaused = 0, 0, true
 	a.videoName = filepath.Base(path)
 	a.videoSize = st.Size()
+	if hashSize > 0 {
+		a.videoSize = hashSize
+	}
 	a.videoDur = 0 // 换片后等待新 mpv 的 duration 事件，不能复用上一部影片的时长
+	a.videoHash = videoHash
 	a.fileSent = false
+	a.fileInfoPending = false
 	a.mu.Unlock()
 
 	showMpvHost(host, false) // 由播放页的 ShowVideoHost(true) 决定何时露出
 
+	logf("LoadVideo: %s size=%d hash=%s cost=%s", filepath.Base(path), a.videoSize, videoHash, time.Since(hashStart))
 	info := map[string]interface{}{
 		"path": path,
 		"name": filepath.Base(path),
 		"size": st.Size(),
 		"ext":  filepath.Ext(path),
+		"hash": videoHash,
 	}
-	wailsruntime.EventsEmit(a.ctx, "player:loaded", info)
+	a.emitEvent("player:loaded", info)
 	return info, nil
+}
+
+// videoFileFilters 视频选择对话框的过滤器（ChooseVideo 与 SwitchVideo 共用同一套）。
+var videoFileFilters = []wailsruntime.FileFilter{
+	{DisplayName: "视频文件", Pattern: "*.mp4;*.mkv;*.avi;*.rmvb;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.webm;*.mpg;*.mpeg;*.m4v"},
+	{DisplayName: "所有文件", Pattern: "*.*"},
+}
+
+// SwitchVideo 房内换片（Issue #16）：弹出文件选择框选一个新视频，在**不离开房间、不断开语音**
+// 的前提下把 mpv 换到新片（走 IPC loadfile，不重启 mpv），并按客户端决策规则通知房间：
+//   - switchVideo：用户主动发起换片（成为房间新参考、videoEpoch++、房间 paused@0、通知其他人重选）；
+//   - fileInfo：自己当前 pending/mismatch 且参考是别人建的（对齐房间已有参考，不打扰其他人）。
+//
+// 用户取消对话框时直接返回 nil，播放/房间/语音一切照旧。
+func (a *App) SwitchVideo() error {
+	if a.ctx == nil {
+		return fmt.Errorf("界面尚未就绪，无法打开文件选择框")
+	}
+	path, err := wailsruntime.OpenFileDialog(a.ctx, wailsruntime.OpenDialogOptions{
+		Title:   "选择要切换的视频（不会离开房间，语音不断开）",
+		Filters: videoFileFilters,
+	})
+	if err != nil {
+		return err
+	}
+	if path == "" {
+		return nil // 用户取消：什么都不做，播放/房间/语音保持原样
+	}
+	return a.switchVideoPath(path)
+}
+
+// activeSwitchToken 表示某一次换片的"身份"（a.mu 保护）：换片后 mpv 的 duration 事件
+// 到达时只认这个身份，避免旧片残留的 duration 事件被误当成新片的时长上报。
+type activeSwitchToken struct {
+	path    string
+	epoch   int
+	freshMP bool // mpv 是换了进程（回退路径）还是沿用旧进程
+}
+
+// switchVideoPath 是 SwitchVideo 去掉文件对话框后的可测试核心。
+// 调用方：SwitchVideo（已选好路径）。Release / 语音 / 房间连接全程不碰。
+func (a *App) switchVideoPath(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("文件不存在或无法访问：%s", filepath.Base(path))
+	}
+	name := filepath.Base(path)
+	size := st.Size()
+
+	// Quick Hash 与 LoadVideo 同一套算法（3×64KiB 采样，毫秒级）；失败留空（等价于未上报哈希）。
+	videoHash, hashSize, hashErr := computeQuickHash(path)
+	if hashErr != nil {
+		logf("QuickHash 失败（将不上报哈希）: %v", hashErr)
+		videoHash = ""
+	}
+	if hashSize > 0 {
+		size = hashSize
+	}
+
+	// ---- 决策：发 switchVideo 还是 fileInfo（必须在更新本地状态之前按当前房间状态判定）----
+	a.mu.Lock()
+	initiate := a.shouldInitiateSwitchLocked()
+	inRoom := a.sync != nil && a.connState == "connected"
+	a.mu.Unlock()
+
+	// ---- 换 mpv 媒体：优先走 IPC loadfile（不重启 mpv / 同窗口 / 不闪屏）----
+	a.mu.Lock()
+	p := a.player
+	host := a.hostHWND
+	a.mu.Unlock()
+
+	freshMP := false
+	loadOK := false
+	if p != nil {
+		if err := p.LoadFile(path); err != nil {
+			logf("SwitchVideo: IPC loadfile 失败（%v），回退为重启 mpv", err)
+		} else {
+			loadOK = true
+		}
+	}
+	if !loadOK {
+		// 播放器还没起来（或 IPC 已失效）：干净地起一个 mpv，行为与 LoadVideo 一致。
+		if err := a.restartPlayerForSwitch(path, &host); err != nil {
+			return err
+		}
+		freshMP = true
+	}
+
+	// ---- 更新本地片源状态（标题 / UI / 时长等新 mpv 事件）----
+	a.mu.Lock()
+	a.videoName = name
+	a.videoSize = size
+	a.videoHash = videoHash
+	a.videoDur = 0
+	a.lastPos, a.lastDur = 0, 0
+	a.isPaused = true
+	a.fileSent = false
+	// duration=0 时先标"待补报"；mpv 的 duration 事件到达后会再发一次 fileInfo 补上真实时长。
+	a.fileInfoPending = true
+	a.switchToken = &activeSwitchToken{path: path, epoch: a.videoEpoch, freshMP: freshMP}
+	sc := a.sync
+	a.mu.Unlock()
+
+	a.emitEvent("player:loaded", map[string]interface{}{
+		"path": path,
+		"name": name,
+		"size": size,
+		"ext":  filepath.Ext(path),
+		"hash": videoHash,
+	})
+	a.emitEvent("player:paused", true)
+
+	// ---- 立即通知房间（只发协议消息，绝不离开房间、绝不断开语音）----
+	if sc != nil && inRoom {
+		if initiate {
+			if err := sc.SwitchVideo(name, size, 0, videoHash); err != nil {
+				logf("SwitchVideo: 发送 switchVideo 失败（保留本地已切换的播放器）: %v", err)
+			}
+		} else {
+			// 对齐已有参考：不重置房间、不递增世代，只把本成员的片源报上去（pending → ok/mismatch）。
+			// duration=0 时 SetFileInfo 本身不发（不进 lastFile 缓存），等 duration 事件补发即可。
+			if sc.SetFileInfo(name, size, 0, videoHash) {
+				a.mu.Lock()
+				a.fileSent = true
+				a.fileInfoPending = false
+				a.mu.Unlock()
+			}
+		}
+	}
+	// 不在房间 / 没有同步连接时只换本地播放器：不涉及任何房间协议。
+	logf("SwitchVideo: %s size=%d hash=%s initiate=%v inRoom=%v ipc=%v", name, size, videoHash, initiate, inRoom, loadOK)
+	return nil
+}
+
+// restartPlayerForSwitch 在 mpv 未就绪（或 IPC loadfile 失败）时换片回退路径：
+// 只重建播放器进程，不碰同步连接 / 语音 / 房间状态。返回的 host 用于把新 mpv 嵌进宿主窗口。
+func (a *App) restartPlayerForSwitch(path string, host *uintptr) error {
+	mpv := findMpv()
+	if mpv == "" {
+		return fmt.Errorf("未找到 mpv.exe，请把它放到程序目录的 mpv 子目录下")
+	}
+	h := *host
+	a.mu.Lock()
+	main := a.mainHWND
+	a.mu.Unlock()
+	if h == 0 {
+		if main == 0 {
+			main = findAppWindow()
+		}
+		if main != 0 {
+			h = createMpvHost(main, 0, 0, 1, 1)
+			if h != 0 {
+				a.mu.Lock()
+				a.hostHWND = h
+				a.mu.Unlock()
+				showMpvHost(h, false)
+			}
+		}
+	}
+	if h == 0 {
+		return fmt.Errorf("播放区域尚未就绪，请稍后重试")
+	}
+	a.mu.Lock()
+	old := a.player
+	a.player = nil
+	a.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	p := newPlayer(
+		func(name string, v interface{}) { a.onPlayerEvent(name, v) },
+		func() { a.emitEvent("player:exited", nil) },
+	)
+	if err := p.Start(mpv, path, h); err != nil {
+		logf("SwitchVideo: 重启 mpv 失败: %v", err)
+		return err
+	}
+	a.mu.Lock()
+	a.player = p
+	a.mu.Unlock()
+	*host = h
+	return nil
 }
 
 // StopVideo 结束播放器，确保不残留 mpv 进程。
@@ -755,7 +1003,11 @@ func (a *App) StopVideo() {
 
 // ---------- 房间 ----------
 
-func (a *App) startSync(server, room, name, password string) error {
+// startSync 建立同步连接。action 是进房意图（Issue #17）：
+//   - "create"：用 room 作为自定义房间名创建房间，room 为空则服务器随机生成；
+//   - "join"：加入名为 room 的已有房间；
+//   - ""：旧语义（不存在则新建），仅保留给兼容路径。
+func (a *App) startSync(server, room, name, password, action string) error {
 	a.stopSync()
 
 	sc := newSyncClient(func(ev SyncEvent) { a.onSyncEvent(ev) }, func() (float64, bool) {
@@ -770,15 +1022,20 @@ func (a *App) startSync(server, room, name, password string) error {
 
 	a.mu.Lock()
 	a.sync = sc
+	a.roomCode = room // 自定义房间名先填上；hello 回来会换成服务器确认的最终值
+	a.joinAction = normalizeJoinAction(action)
 	a.connState = "connecting"
+	a.selfName = name
+	// 新连接：清空上一个房间的校验状态，等 hello 回来重新填充。
+	a.resetVerifyStateLocked()
 	a.mu.Unlock()
 
-	logf("连接: server=%s room=%q name=%s loopback=%v", server, room, name, isLoopbackAddr(server))
+	logf("连接: server=%s room=%q name=%s action=%q loopback=%v", server, room, name, action, isLoopbackAddr(server))
 	if isLoopbackAddr(server) {
 		logf("警告: %s 是回环地址，只有本机能连；如果朋友不在同一台电脑，双方会各自连到不同的服务器", server)
 	}
-	wailsruntime.EventsEmit(a.ctx, "room:connecting", map[string]interface{}{"room": room})
-	if err := sc.Connect(server, room, name, password); err != nil {
+	a.emitEvent("room:connecting", map[string]interface{}{"room": room, "action": action})
+	if err := sc.Connect(server, room, name, password, action); err != nil {
 		a.mu.Lock()
 		a.connState = "disconnected"
 		a.mu.Unlock()
@@ -793,17 +1050,22 @@ func (a *App) stopSync() {
 	a.sync = nil
 	a.roomState = ""
 	a.roomCode = ""
+	a.joinAction = ""
 	a.connState = "idle"
 	// 离房/换房要清掉语音凭据：Token 属于"上一个房间"，留着只会让前端连错房间。
 	a.voiceURL, a.voiceToken = "", ""
+	// Issue #18：房间级校验信息也属于上一个房间，一起清掉。
+	a.resetVerifyStateLocked()
 	a.mu.Unlock()
 	if sc != nil {
 		sc.Close()
 	}
 }
 
-// CreateRoom 用当前已载入的视频创建房间。
-func (a *App) CreateRoom(name, password string) (map[string]interface{}, error) {
+// CreateRoom 用当前已载入的视频创建房间（Issue #17：支持自定义房间名）。
+// customRoom 留空表示由服务器随机生成 6 位房间码；填了则按「中文/英文/数字、最多 6 字」
+// 校验，规范化后通过 action=create 发给服务器，已存在时由服务器返回 joinError。
+func (a *App) CreateRoom(customRoom, name, password string) (map[string]interface{}, error) {
 	a.mu.Lock()
 	hasVideo := a.player != nil
 	server := a.cfg.Server
@@ -818,22 +1080,32 @@ func (a *App) CreateRoom(name, password string) (map[string]interface{}, error) 
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("请填写昵称")
 	}
-	if err := a.startSync(server, "", name, password); err != nil {
+	code := ""
+	if strings.TrimSpace(customRoom) != "" {
+		code = normalizeRoomCode(customRoom)
+		if err := validateRoomCode(code); err != nil {
+			return nil, err
+		}
+	}
+	if err := a.startSync(server, code, name, password, ActionCreate); err != nil {
 		return nil, err
 	}
-	return map[string]interface{}{"ok": true}, nil
+	return map[string]interface{}{"ok": true, "room": code}, nil
 }
 
-// JoinRoom 加入已有房间。
+// JoinRoom 加入已有房间（Issue #17：action=join，房间不存在由服务器返回 joinError）。
 func (a *App) JoinRoom(room, name, password string) (map[string]interface{}, error) {
 	a.mu.Lock()
 	hasVideo := a.player != nil
 	server := a.cfg.Server
 	a.mu.Unlock()
 
-	room = strings.ToUpper(strings.TrimSpace(room))
-	if room == "" {
-		return nil, fmt.Errorf("请填写房间码")
+	code := normalizeRoomCode(room)
+	if code == "" {
+		return nil, fmt.Errorf("请填写房间名")
+	}
+	if err := validateRoomCode(code); err != nil {
+		return nil, err
 	}
 	if !hasVideo {
 		return nil, fmt.Errorf("请先选择一部本地视频")
@@ -844,17 +1116,69 @@ func (a *App) JoinRoom(room, name, password string) (map[string]interface{}, err
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("请填写昵称")
 	}
-	if err := a.startSync(server, room, name, password); err != nil {
+	if err := a.startSync(server, code, name, password, ActionJoin); err != nil {
 		return nil, err
 	}
-	return map[string]interface{}{"ok": true}, nil
+	return map[string]interface{}{"ok": true, "room": code}, nil
+}
+
+// currentJoinAction 返回本次进房意图（create / join / ""），受 mu 保护。
+func (a *App) currentJoinAction() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.joinAction
+}
+
+// ensureRoomActionHint 在服务端没有 action 约定（旧版服务器，create 已存在时会静默加入）
+// 时，为「创建却进了已有房间」这种罕见情况补一条提示；新服务器会直接返回 joinError，
+// 走到这里的 created=false 只会出现在旧版服务器上。
+func ensureRoomActionHint(action string, created bool) string {
+	if action == ActionCreate && !created {
+		return "该房间名已存在，已进入已有房间；要新建房间请换一个房间名"
+	}
+	return ""
+}
+
+// friendlyJoinError 把服务端 joinError 的原文翻译成界面直接可用的提示。
+// 服务端文案是英文（name already taken / wrong room password / room full …），
+// 而自定义房间名相关的几条已经是中文（Issue #17）；这里统一成中文提示，
+// 未知错误原样保留，方便排查而不是被吞掉。
+func friendlyJoinError(msg, action string) string {
+	m := strings.TrimSpace(msg)
+	low := strings.ToLower(m)
+	switch {
+	case m == "":
+		return "加入房间失败，请稍后重试"
+	case strings.Contains(m, "房间名最多"):
+		return m // 房间名规则（服务端原文已是中文）
+	case strings.Contains(m, "房间已存在") || strings.Contains(low, "already exists"):
+		return "房间已存在，请换一个房间名或改为加入房间"
+	case strings.Contains(m, "房间不存在") || strings.Contains(low, "not found") || strings.Contains(low, "does not exist"):
+		return "房间不存在，请检查房间名是否正确"
+	case strings.Contains(low, "unknown action"):
+		return "服务器版本过旧，暂不支持该操作，请升级服务器"
+	case m == "name required" || strings.Contains(low, "nickname") || strings.Contains(low, "name required"):
+		return "请填写昵称"
+	case strings.Contains(low, "name already taken"):
+		return "该昵称已被房间里的成员占用，请换一个昵称"
+	case strings.Contains(low, "password") || strings.Contains(low, "密码"):
+		return "房间密码不正确，请检查后重试"
+	case strings.Contains(low, "room full") || strings.Contains(m, "房间已满"):
+		return "房间人数已满"
+	case strings.Contains(m, "请输入房间名"):
+		return "请填写房间名"
+	}
+	if action == ActionJoin && strings.Contains(m, "请输入") {
+		return "请填写房间名"
+	}
+	return m
 }
 
 // LeaveRoom 离开房间并停止播放。
 func (a *App) LeaveRoom() {
 	a.stopSync()
 	a.StopVideo()
-	wailsruntime.EventsEmit(a.ctx, "room:left", nil)
+	a.emitEvent("room:left", nil)
 }
 
 // CopyText 复制到剪贴板（房间码、诊断信息）。
@@ -878,6 +1202,17 @@ func (a *App) GetState() map[string]interface{} {
 	voiceAvailable := a.voiceURL != "" && a.voiceToken != ""
 	ontop := a.cfg.alwaysOnTop()
 	closeToTray := a.cfg.closeToTray()
+	verifyHost := a.verifyHost
+	verifyMode := a.verifyMode
+	refFile := a.refFile
+	refSize := a.refSize
+	refDuration := a.refDuration
+	refHash := a.refHash
+	selfName := a.selfName
+	blockReason := a.playBlockReasonLocked()
+	selfMismatch := a.isSelfMismatchedLocked()
+	videoEpoch := a.videoEpoch
+	refSwitcher := a.refSwitcher
 	a.mu.Unlock()
 
 	if p != nil {
@@ -910,7 +1245,46 @@ func (a *App) GetState() map[string]interface{} {
 		"voiceAvailable": voiceAvailable,
 		"alwaysOnTop":    ontop,
 		"closeToTray":    closeToTray,
+		// —— Issue #18：片源一致性 / 房主 / 校验模式 / 参考片源 ——
+		"host":            verifyHost,
+		"verifyMode":      verifyMode,
+		"refFile":         refFile,
+		"refSize":         refSize,
+		"refDuration":     refDuration,
+		"refHash":         refHash,
+		"myName":          selfName,
+		"videoEpoch":      videoEpoch,
+		"refSwitcher":     refSwitcher,
+		"playBlocked":     blockReason != "",
+		"playBlockReason": blockReason,
+		"selfMismatch":    selfMismatch,
 	}
+}
+
+// SetVerifyMode 房主切换房间片源校验模式（Issue #18：strict / lenient）。
+// 非房主调用会被服务器以 error{code:"HOST_ONLY"} 拒绝；本地先校验取值。
+// 成功后服务器广播 members（带新的 verifyMode 与重算后的 fileMatch），本地状态以广播为准。
+func (a *App) SetVerifyMode(mode string) error {
+	norm, ok := normalizeVerifyMode(mode)
+	if !ok || strings.TrimSpace(mode) == "" {
+		return fmt.Errorf("校验模式只能是 strict 或 lenient")
+	}
+	a.mu.Lock()
+	sc := a.sync
+	host := a.verifyHost
+	self := a.selfName
+	a.mu.Unlock()
+	if sc == nil {
+		return fmt.Errorf("尚未加入房间")
+	}
+	if host != "" && self != "" && host != self {
+		return fmt.Errorf("只有房主可以修改校验模式")
+	}
+	if err := sc.SendRoomConfig(norm); err != nil {
+		return err
+	}
+	logf("请求切换校验模式: %s", norm)
+	return nil
 }
 
 // VoiceConfig 返回当前房间的 LiveKit 接入信息，供前端迟挂载/重连时取当前值。
@@ -940,6 +1314,12 @@ func (a *App) TogglePlay() (bool, error) {
 		paused = v
 	}
 	if paused {
+		// Issue #18 双重拦截（本地侧）：房间有参考片源且任一在线成员 fileMatch != "ok"，
+		// 直接挡住起播——不发送 play，强制保持暂停，并把原因推给界面。
+		if reason := a.playBlockReason(); reason != "" {
+			a.blockPlay(reason, "TogglePlay")
+			return true, nil
+		}
 		pos := a.knownPos()
 		rate := 1.0
 		if r, ok := p.getFloat("speed"); ok && r > 0 {
@@ -1046,6 +1426,168 @@ func (a *App) ToggleFullscreen() bool {
 	return full
 }
 
+// ---------- 片源一致性：房间级校验状态与双拦截（Issue #18） ----------
+
+// resetVerifyStateLocked 清空房间级校验状态（需持有 a.mu）。离房 / 换房 / 新连接时调用。
+func (a *App) resetVerifyStateLocked() {
+	a.verifyHost = ""
+	a.verifyMode = VerifyModeStrict
+	a.refFile = ""
+	a.refSize = 0
+	a.refDuration = 0
+	a.refHash = ""
+	a.roomMembers = nil
+	// Issue #16：片源世代 / 最近切换者也属于上一个房间，一并清掉。
+	a.videoEpoch = 0
+	a.refSwitcher = ""
+	a.switchToken = nil
+}
+
+// roomHasRefLocked 房间是否已建立可校验的参考片源（与服务端 refReadyForPlay 口径一致：
+// 有哈希或有正时长才算；只有文件名不足以判断一致性）。
+func (a *App) roomHasRefLocked() bool {
+	return a.refHash != "" || a.refDuration > 0
+}
+
+// memberMatch 取成员的一致性结果：空串按 "pending" 处理（旧服务器 / 尚未上报）。
+func memberMatch(m MemberInfo) string {
+	if m.FileMatch == "" {
+		return FileMatchPending
+	}
+	return m.FileMatch
+}
+
+// isHostMember 判断成员是否是当前房主：优先 isHost 标记，缺省时按昵称匹配 host。
+func isHostMember(m MemberInfo, host string) bool {
+	if m.IsHost {
+		return true
+	}
+	return host != "" && m.Name == host
+}
+
+// badMembersLocked 列出所有在线成员中 fileMatch != "ok" 的人（需持有 a.mu）。
+// 未带 online 字段的旧服务器成员视为在线（omitempty 时默认零值，服务端只下发在线成员）。
+func (a *App) badMembersLocked() []MemberInfo {
+	if !a.roomHasRefLocked() {
+		return nil
+	}
+	var bad []MemberInfo
+	for _, m := range a.roomMembers {
+		if memberMatch(m) != FileMatchOK {
+			bad = append(bad, m)
+		}
+	}
+	return bad
+}
+
+// describeBadMembers 生成 "B(不一致)、C(待校验)" 形式的人名列表，与服务端 mismatchSummary 一致。
+func describeBadMembers(bad []MemberInfo) string {
+	parts := make([]string, 0, len(bad))
+	for _, m := range bad {
+		reason := "不一致"
+		if memberMatch(m) == FileMatchPending {
+			reason = "待校验"
+		}
+		parts = append(parts, m.Name+"("+reason+")")
+	}
+	return strings.Join(parts, "、")
+}
+
+// playBlockReasonLocked 房间级播放拦截判定（需持有 a.mu）：
+// 房间有参考片源且任一在线成员 fileMatch != "ok" 时返回中文原因，否则返回空串。
+// 原因里点名不一致/待校验成员与当前校验模式，方便用户知道该换片还是该切宽松模式。
+func (a *App) playBlockReasonLocked() string {
+	bad := a.badMembersLocked()
+	if len(bad) == 0 {
+		return ""
+	}
+	modeLabel := "严格校验"
+	if a.verifyMode == VerifyModeLenient {
+		modeLabel = "仅校验时长"
+	}
+	msg := "片源校验未通过，无法播放（当前模式：" + modeLabel + "）；以下成员片源不一致或尚未上报：" + describeBadMembers(bad)
+	if a.verifyHost != "" && a.verifyHost == a.selfName {
+		msg += "。请重新选择与房间一致的视频，或切换为「仅校验时长」"
+	} else {
+		msg += "。请重新选择与房间一致的视频，或请房主切换为「仅校验时长」"
+	}
+	return msg
+}
+
+// playBlockReason 返回当前是否被房间级校验拦截（空串 = 允许播放）。
+func (a *App) playBlockReason() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.playBlockReasonLocked()
+}
+
+// isSelfMismatchedLocked 自己那一行的 fileMatch 不是 ok（需持有 a.mu）。
+// 房间无参考时不拦截（旧房间 / 尚未有人上报片源）。
+func (a *App) isSelfMismatchedLocked() bool {
+	if !a.roomHasRefLocked() || a.selfName == "" {
+		return false
+	}
+	for _, m := range a.roomMembers {
+		if m.Name == a.selfName {
+			return memberMatch(m) != FileMatchOK
+		}
+	}
+	return false
+}
+
+// isSelfMismatched 同 isSelfMismatchedLocked，自行加锁（供事件回调使用）。
+func (a *App) isSelfMismatched() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.isSelfMismatchedLocked()
+}
+
+// blockPlay 拦截本地起播：强制暂停、不发 play，推送 room:mismatch / room:error 警告。
+// 调用方（TogglePlay / onPlayerEvent pause / applyRemote）已确认处于拦截条件。
+func (a *App) blockPlay(reason, source string) {
+	a.mu.Lock()
+	p := a.player
+	a.isPaused = true
+	a.roomState = "paused"
+	self := a.selfName
+	members := append([]MemberInfo(nil), a.roomMembers...)
+	host, mode := a.verifyHost, a.verifyMode
+	a.mu.Unlock()
+
+	if p != nil {
+		p.Pause()
+	}
+	logf("[校验拦截] %s: %s", source, reason)
+	a.emitEvent("player:paused", true)
+	a.emitEvent("room:mismatch", map[string]interface{}{
+		"reason":     reason,
+		"source":     source,
+		"host":       host,
+		"verifyMode": mode,
+		"myName":     self,
+		"members":    members,
+	})
+	a.emitEvent("room:error", reason)
+}
+
+// applyRoomMetaLocked 把 hello / members 携带的房间级校验信息写入 App（需持有 a.mu）。
+// verifyMode 缺省按 strict（与服务端 normalizeVerifyMode 一致）；refHash 做规范化。
+// Issue #16：videoEpoch / refSwitcher 一并写入（旧服务器缺省时为 0 / ""）。
+func (a *App) applyRoomMetaLocked(host, verifyMode, refFile string, refSize int64, refDuration float64, refHash string, videoEpoch int, refSwitcher string) {
+	a.verifyHost = host
+	if mode, ok := normalizeVerifyMode(verifyMode); ok {
+		a.verifyMode = mode
+	} else {
+		a.verifyMode = VerifyModeStrict
+	}
+	a.refFile = refFile
+	a.refSize = refSize
+	a.refDuration = refDuration
+	a.refHash = normalizeFileHash(refHash)
+	a.videoEpoch = videoEpoch
+	a.refSwitcher = refSwitcher
+}
+
 // ---------- 同步事件 ----------
 
 func (a *App) onSyncEvent(ev SyncEvent) {
@@ -1061,30 +1603,50 @@ func (a *App) onSyncEvent(ev SyncEvent) {
 		again, _ := d["again"].(bool)
 		voiceURL, _ := d["voiceUrl"].(string)
 		voiceToken, _ := d["voiceToken"].(string)
+		host, _ := d["host"].(string)
+		verifyMode, _ := d["verifyMode"].(string)
+		refFile, _ := d["refFile"].(string)
+		refSize, _ := d["refSize"].(float64)
+		refDuration, _ := d["refDuration"].(float64)
+		refHash, _ := d["refHash"].(string)
+		videoEpoch := toInt(d["videoEpoch"])
+		refSwitcher, _ := d["refSwitcher"].(string)
 
 		voiceOn := voiceURL != "" && voiceToken != ""
 		// 只记 token 长度，内容绝不进日志（公开文档/issue 里贴日志不泄漏凭据）
-		logf("joined room=%s created=%v again=%v state=%s pos=%.2f members=%d voice=%d tokenLen=%d",
-			room, created, again, state, pos, len(members), boolToInt(voiceOn), len(voiceToken))
+		logf("joined room=%s created=%v again=%v state=%s pos=%.2f members=%d voice=%d tokenLen=%d host=%q verifyMode=%q ref=%q/%d/%.1f epoch=%d switcher=%q",
+			room, created, again, state, pos, len(members), boolToInt(voiceOn), len(voiceToken), host, verifyMode, refFile, int64(refSize), refDuration, videoEpoch, refSwitcher)
 
 		a.mu.Lock()
 		a.roomCode = room
 		a.connState = "connected"
 		a.fileSent = false
 		a.voiceURL, a.voiceToken = voiceURL, voiceToken
-		name, size, dur := a.videoName, a.videoSize, a.videoDur
+		a.roomMembers = append([]MemberInfo(nil), members...)
+		a.applyRoomMetaLocked(host, verifyMode, refFile, int64(refSize), refDuration, refHash, videoEpoch, refSwitcher)
+		action := a.joinAction
+		name, size, dur, hash := a.videoName, a.videoSize, a.videoDur, a.videoHash
 		sc := a.sync
 		a.mu.Unlock()
 
 		a.applyRemote(state, pos, rate)
 
 		// 只有完整有效的片源信息才发送并标记完成；duration=0 时等待 mpv 事件补发。
-		a.trySendFileInfo(sc, name, size, dur)
+		a.trySendFileInfo(sc, name, size, dur, hash)
 
-		wailsruntime.EventsEmit(a.ctx, "room:joined", map[string]interface{}{
+		// 旧版服务器没有 action 语义时，create 撞到已有房间会静默加入 —— 补一条明确提示。
+		hint := ""
+		if !again {
+			hint = ensureRoomActionHint(action, created)
+		}
+		a.emitEvent("room:joined", map[string]interface{}{
 			"room": room, "created": created, "state": state,
 			"position": pos, "rate": rate, "members": members, "again": again,
 			"voiceUrl": voiceURL, "voiceToken": voiceToken,
+			"action": action, "hint": hint,
+			"host": host, "verifyMode": verifyMode,
+			"refFile": refFile, "refSize": int64(refSize), "refDuration": refDuration, "refHash": refHash,
+			"videoEpoch": videoEpoch, "refSwitcher": refSwitcher,
 		})
 
 	case "state":
@@ -1094,35 +1656,120 @@ func (a *App) onSyncEvent(ev SyncEvent) {
 		rate, _ := d["rate"].(float64)
 		op, _ := d["operator"].(string)
 		reason, _ := d["reason"].(string)
+		file, _ := d["file"].(string)
+		videoEpoch := toInt(d["videoEpoch"])
+		// Issue #16 房内换片：其他成员发起了换片。这里**只是被通知**：
+		//   - 把房间定位到 0 秒并暂停（不离开房间、不断开语音、不改参考片源）；
+		//   - 把视频世代 / 参考文件名同步过来，自己那一行随之变成 pending；
+		//   - 推送 room:videoSwitched 让前端提示"X 切换了新视频『file』，请选择对应本地视频"。
+		// 之后用户选片时 shouldInitiateSwitchLocked() 为 false → 只发 fileInfo 对齐，
+		// 绝不会再发 switchVideo 把别人打成 pending（docs §13.5）。
+		if reason == "switchVideo" {
+			a.applyRemoteVideoCut(state, pos, rate, file, videoEpoch, op)
+			a.emitEvent("room:videoSwitched", map[string]interface{}{
+				"operator":   op,
+				"file":       file,
+				"videoEpoch": videoEpoch,
+			})
+			a.emitEvent("room:state", map[string]interface{}{
+				"state": state, "position": pos, "rate": rate, "operator": op, "reason": reason,
+				"file": file, "videoEpoch": videoEpoch,
+			})
+			return
+		}
 		a.applyRemote(state, pos, rate)
-		wailsruntime.EventsEmit(a.ctx, "room:state", map[string]interface{}{
+		if reason == "fileMismatch" {
+			// 服务端因片源不一致自动暂停 / 弹回：给界面一条明确提示。
+			a.emitEvent("room:mismatch", map[string]interface{}{
+				"reason":   "服务器因片源不一致自动暂停",
+				"source":   "fileMismatch",
+				"operator": op,
+			})
+		}
+		a.emitEvent("room:state", map[string]interface{}{
 			"state": state, "position": pos, "rate": rate, "operator": op, "reason": reason,
 		})
 
 	case "members":
-		wailsruntime.EventsEmit(a.ctx, "room:members", ev.Data)
+		if d, ok := ev.Data.(map[string]interface{}); ok {
+			members, _ := d["members"].([]MemberInfo)
+			host, _ := d["host"].(string)
+			verifyMode, _ := d["verifyMode"].(string)
+			refFile, _ := d["refFile"].(string)
+			refSize, _ := d["refSize"].(float64)
+			refDuration, _ := d["refDuration"].(float64)
+			refHash, _ := d["refHash"].(string)
+			videoEpoch := toInt(d["videoEpoch"])
+			refSwitcher, _ := d["refSwitcher"].(string)
+			a.mu.Lock()
+			a.roomMembers = append([]MemberInfo(nil), members...)
+			a.applyRoomMetaLocked(host, verifyMode, refFile, int64(refSize), refDuration, refHash, videoEpoch, refSwitcher)
+			a.mu.Unlock()
+		}
+		a.emitEvent("room:members", ev.Data)
 
 	case "notice":
-		wailsruntime.EventsEmit(a.ctx, "room:notice", ev.Data)
+		a.emitEvent("room:notice", ev.Data)
 
 	case "reconnecting":
 		a.mu.Lock()
 		a.connState = "reconnecting"
 		a.mu.Unlock()
-		wailsruntime.EventsEmit(a.ctx, "room:reconnecting", ev.Data)
+		a.emitEvent("room:reconnecting", ev.Data)
 
-	case "error":
+	case "joinError":
+		// Issue #17：服务端显式拒绝进房（房间已存在 / 不存在 / 名称非法 / 密码错误…）。
+		// 把服务端原文翻译成友好提示后发给前端，前端按 room:error 展示（表单页直接显示，
+		// 尚未切到播放页）。这里只透传，不再动 joinAttempt 等前端状态。
+		msg, _ := ev.Data.(string)
+		friendly := friendlyJoinError(msg, a.currentJoinAction())
+		logf("进房失败: server=%q uimsg=%q", msg, friendly)
 		a.mu.Lock()
 		a.connState = "disconnected"
 		a.mu.Unlock()
-		wailsruntime.EventsEmit(a.ctx, "room:error", ev.Data)
+		a.emitEvent("room:error", friendly)
+
+	case "error":
+		// Issue #18：error 现在带机器可读 code（FILE_MISMATCH / HOST_ONLY / INVALID_VERIFY_MODE）。
+		// 普通 error（如限流、bad json）仍然视为连接层错误；片源类错误不把连接标成断开。
+		msg, code := "", ""
+		switch v := ev.Data.(type) {
+		case map[string]interface{}:
+			msg, _ = v["message"].(string)
+			code, _ = v["code"].(string)
+		case string:
+			msg = v
+		}
+		if msg == "" {
+			msg = "服务器返回错误"
+		}
+		logf("recv error code=%q msg=%q", code, msg)
+		if code == CodeFileMismatch {
+			a.forcePausedForMismatch()
+			a.emitEvent("room:mismatch", map[string]interface{}{
+				"reason": msg,
+				"source": "server:" + code,
+				"code":   code,
+			})
+			a.emitEvent("room:error", msg)
+			return
+		}
+		if code != "" {
+			// HOST_ONLY / INVALID_VERIFY_MODE 等：只提示，不断开连接。
+			a.emitEvent("room:error", msg)
+			return
+		}
+		a.mu.Lock()
+		a.connState = "disconnected"
+		a.mu.Unlock()
+		a.emitEvent("room:error", msg)
 
 	case "closed":
 		// 只是"这条连接断了"，重连由同步层自己接手，界面先显示重连中
 		a.mu.Lock()
 		a.connState = "reconnecting"
 		a.mu.Unlock()
-		wailsruntime.EventsEmit(a.ctx, "room:closed", ev.Data)
+		a.emitEvent("room:closed", ev.Data)
 	}
 }
 
@@ -1135,12 +1782,23 @@ func (a *App) applyRemote(state string, pos, rate float64) {
 	a.mu.Lock()
 	p := a.player
 	prev := a.roomState
-	a.roomState = state
 	a.isPaused = state != "playing"
 	sc := a.sync
+	// Issue #18 双重拦截（跟随远端侧）：远端 sync "playing" 到来时，如果房间有参考片源且
+	// 自己这一行 fileMatch != "ok"（或任一在线成员不一致，播放当前就不该发生），
+	// 拒绝跟随播放——保持暂停并给出警告，不向房间回报 playing。
+	blocked := state == "playing" && a.isSelfMismatchedLocked()
+	if blocked {
+		a.roomState = "paused"
+	} else {
+		a.roomState = state
+	}
 	a.mu.Unlock()
 
 	if p == nil {
+		if blocked {
+			a.notifyRemoteBlocked()
+		}
 		return
 	}
 	threshold := 1.5
@@ -1155,6 +1813,12 @@ func (a *App) applyRemote(state string, pos, rate float64) {
 	if err := p.SetRate(rate); err != nil {
 		logf("applyRemote 设置倍速 %.2f 失败: %v", rate, err)
 	}
+	if blocked {
+		logf("applyRemote: 远端要求播放，但本地片源未通过校验，保持暂停")
+		p.Pause()
+		a.notifyRemoteBlocked()
+		return
+	}
 	if state == "playing" {
 		p.Play()
 	} else {
@@ -1166,19 +1830,132 @@ func (a *App) applyRemote(state string, pos, rate float64) {
 	}
 }
 
+// applyRemoteVideoCut 处理远端 switchVideo 通知（Issue #16）：房间被重置为 paused @ 0，
+// 本地播放器也必须定格在 0 秒（即使 mpv 已经在 0 也要显式 pause + seek 0，避免"旧片继续播"）。
+// 同时把房间的 videoEpoch / refFile 写进本地状态，让自己变成待校验（pending）并等待用户选片。
+// 绝不调用 stopSync / LeaveRoom，语音（LiveKit）与 WebSocket 房间连接完全不动。
+func (a *App) applyRemoteVideoCut(state string, pos, rate float64, file string, videoEpoch int, operator string) {
+	if !validRemoteRate(rate) {
+		rate = 1.0
+	}
+	a.mu.Lock()
+	p := a.player
+	a.isPaused = true
+	a.roomState = "paused"
+	a.lastPos = 0
+	a.fileSent = false
+	a.fileInfoPending = false
+	if videoEpoch > 0 {
+		a.videoEpoch = videoEpoch
+	}
+	if file != "" {
+		a.refFile = file
+	}
+	a.mu.Unlock()
+
+	if p != nil {
+		_ = p.Pause()
+		_ = p.Seek(0)
+		_ = p.SetRate(rate)
+	}
+	logf("[换片] 远端 %q 切换了新视频 file=%q epoch=%d：本地暂停并回到 0 秒，等待重新选片", operator, file, videoEpoch)
+	a.emitEvent("player:paused", true)
+}
+
+// toInt 把事件 map 里的数字（float64 或 int）安全转成 int，取不到返回 0。
+func toInt(v interface{}) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	}
+	return 0
+}
+
+// shouldInitiateSwitchLocked 实现 Issue #16 的客户端决策规则（docs §13.5，需持有 a.mu）：
+//
+//   - 自己当前**不是** "ok"（pending / mismatch）且房间已有参考片源且 refSwitcher 不是自己
+//     → false：只发 fileInfo 对齐房间已有参考，绝不再发 switchVideo（否则 videoEpoch 再次
+//       递增，把别人打成 pending）；
+//   - 其它情况（自己是 ok，或自己就是 refSwitcher，或房间还没有参考片源）
+//     → true：发 switchVideo，把自己的新片设为房间参考、重置房间 paused@0。
+//
+// 未进房（没有 sync 客户端）时返回 true：此时只更新本地播放器，不涉及房间语义。
+func (a *App) shouldInitiateSwitchLocked() bool {
+	if a.sync == nil {
+		return true
+	}
+	if !a.roomHasRefLocked() {
+		return true
+	}
+	if a.selfName != "" && a.refSwitcher == a.selfName {
+		return true
+	}
+	// 自己那一行：找不到时按 pending 处理（memberMatch 口径），即"对齐已有参考"。
+	selfMatch := FileMatchPending
+	if a.selfName != "" {
+		for _, m := range a.roomMembers {
+			if m.Name == a.selfName {
+				selfMatch = memberMatch(m)
+				break
+			}
+		}
+	}
+	if selfMatch != FileMatchOK {
+		return false
+	}
+	return true
+}
+
+// notifyRemoteBlocked 远端请求播放被本地片源校验拦下时的界面提示/事件（不碰播放器）。
+func (a *App) notifyRemoteBlocked() {
+	a.mu.Lock()
+	reason := a.playBlockReasonLocked()
+	a.isPaused = true
+	a.mu.Unlock()
+	if reason == "" {
+		reason = "片源校验未通过，无法播放"
+	}
+	a.emitEvent("player:paused", true)
+	a.emitEvent("room:mismatch", map[string]interface{}{
+		"reason": reason,
+		"source": "remoteSync",
+	})
+	a.emitEvent("room:error", reason)
+}
+
+// forcePausedForMismatch 服务端判定片源不一致（error{code:"FILE_MISMATCH"} 或
+// sync{state:"paused",reason:"fileMismatch"}）时强制本地保持暂停。
+func (a *App) forcePausedForMismatch() {
+	a.mu.Lock()
+	p := a.player
+	a.isPaused = true
+	a.roomState = "paused"
+	a.mu.Unlock()
+	if p != nil {
+		p.Pause()
+	}
+	a.emitEvent("player:paused", true)
+}
+
 func validRemoteRate(rate float64) bool {
 	return rate > 0 && rate < 8 && !math.IsNaN(rate) && !math.IsInf(rate, 0)
 }
 
 // trySendFileInfo 只有 WebSocket 实际写入成功后才设置 fileSent。
 // 无效时长或发送失败都会保留 false，使后续 duration/重连路径仍能补发。
-func (a *App) trySendFileInfo(sc *SyncClient, name string, size int64, dur float64) {
-	if sc == nil || !sc.SetFileInfo(name, size, dur) {
+// Issue #18：fileInfo 携带 Quick Hash（LoadVideo 时算好），strict 模式下服务端据此判定一致性。
+func (a *App) trySendFileInfo(sc *SyncClient, name string, size int64, dur float64, fileHash string) {
+	if sc == nil || !sc.SetFileInfo(name, size, dur, fileHash) {
 		return
 	}
 	a.mu.Lock()
 	if a.sync == sc {
 		a.fileSent = true
+		a.fileInfoPending = false // 已带有效时长发出，无需再补报
 	}
 	a.mu.Unlock()
 }
@@ -1199,10 +1976,26 @@ func (a *App) onPlayerEvent(name string, v interface{}) {
 			a.videoDur = f
 			sc := a.sync
 			sent := a.fileSent
-			vname, vsize := a.videoName, a.videoSize
+			pending := a.fileInfoPending
+			tok := a.switchToken
+			epoch := a.videoEpoch
+			vname, vsize, vhash := a.videoName, a.videoSize, a.videoHash
 			a.mu.Unlock()
-			if sc != nil && !sent {
-				a.trySendFileInfo(sc, vname, vsize, f)
+			// Issue #16：换片时 switchVideo 可能只带 duration=0 发出去（fileInfoPending=true），
+			// 新片时长读出来后必须再补一次 fileInfo（服务端据此更新 refDuration / 校验时长）。
+			// 只认本次换片身份的 duration（避免换片瞬间旧片残留事件被误报）：
+			//   - 路径不同 / 世代已变 / 已换新 mpv 进程 → 不是新片的时长，只更新 lastDur/videoDur；
+			//   - 身份匹配 → 按原逻辑补报（!sent || pending）。
+			stale := false
+			if tok != nil {
+				if tok.path != "" && tok.freshMP {
+					tok.freshMP = false // 新 mpv 进程的第一次 duration 就是新片的，认它
+				} else if tok.epoch != epoch {
+					stale = true
+				}
+			}
+			if sc != nil && !stale && (!sent || pending) {
+				a.trySendFileInfo(sc, vname, vsize, f, vhash)
 			}
 		}
 	case "volume":
@@ -1221,6 +2014,15 @@ func (a *App) onPlayerEvent(name string, v interface{}) {
 		st := a.roomState
 		sc := a.sync
 		a.mu.Unlock()
+
+		// Issue #18 双重拦截（本地直按 / 外部解除暂停）：mpv 被直接取消暂停（b=false）时，
+		// 若房间有参考片源且任一成员 fileMatch != "ok"，立刻强制暂停回去，绝不 broadcast play。
+		if !b {
+			if reason := a.playBlockReason(); reason != "" {
+				a.blockPlay(reason, "playerUnpause")
+				return
+			}
+		}
 
 		a.setPaused(b)
 		if sc == nil || st == "" {
@@ -1269,7 +2071,7 @@ func (a *App) setPaused(v bool) {
 	a.mu.Lock()
 	a.isPaused = v
 	a.mu.Unlock()
-	wailsruntime.EventsEmit(a.ctx, "player:paused", v)
+	a.emitEvent("player:paused", v)
 }
 
 // ---------- 日志 ----------

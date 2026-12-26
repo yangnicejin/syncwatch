@@ -40,10 +40,10 @@ func TestIncompleteFileInfoDoesNotOverwriteCacheOrMarkSent(t *testing.T) {
 	a.sync = sc
 
 	// 没有 WebSocket 时，有效信息可缓存供重连使用，但必须报告发送失败。
-	if sc.SetFileInfo("movie.mkv", 123, 90) {
+	if sc.SetFileInfo("movie.mkv", 123, 90, "") {
 		t.Fatal("无连接时 SetFileInfo 不应报告发送成功")
 	}
-	a.trySendFileInfo(sc, "movie.mkv", 123, 0)
+	a.trySendFileInfo(sc, "movie.mkv", 123, 0, "")
 	if a.fileSent {
 		t.Fatal("duration=0 不应把 fileSent 标记为 true")
 	}
@@ -55,12 +55,13 @@ func TestIncompleteFileInfoDoesNotOverwriteCacheOrMarkSent(t *testing.T) {
 		t.Fatalf("有效片源缓存不正确: file=%q dur=%v size=%d", file, dur, size)
 	}
 
-	if sc.SetFileInfo("movie.mkv", 0, 0) {
+	if sc.SetFileInfo("movie.mkv", 0, 0, "") {
 		t.Fatal("不完整片源信息不应发送")
 	}
 	sc.mu.Lock()
 	file, dur, size = sc.lastFile, sc.lastDur, sc.lastSize
 	sc.mu.Unlock()
+
 	if file != "movie.mkv" || dur != 90 || size != 123 {
 		t.Fatalf("不完整信息覆盖了有效缓存: file=%q dur=%v size=%d", file, dur, size)
 	}

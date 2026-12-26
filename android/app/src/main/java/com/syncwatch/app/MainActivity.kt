@@ -51,6 +51,11 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -86,6 +91,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     private lateinit var etRoom: EditText
     private lateinit var etPass: EditText
     private lateinit var roomFields: View
+    private lateinit var tvRoomLabel: TextView
     private lateinit var btnTogglePassword: TextView
     private lateinit var passwordContainer: View
     private lateinit var advancedToggle: View
@@ -116,6 +122,8 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     private lateinit var panelMembersList: LinearLayout
     private lateinit var fileWarningText: TextView
     private lateinit var btnPortraitFullscreen: Button
+    private lateinit var btnPanelSwitchVideo: Button
+    private lateinit var btnDrawerSwitchVideo: TextView
     private lateinit var btnLeaveRoom: TextView
     private lateinit var panelServerText: TextView
     private lateinit var membersDrawer: View
@@ -123,6 +131,12 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     private lateinit var drawerPanel: View
     private lateinit var drawerSubtitle: TextView
     private lateinit var drawerMembersList: LinearLayout
+    private lateinit var panelVerifyModeRow: View
+    private lateinit var panelBtnVerifyStrict: TextView
+    private lateinit var panelBtnVerifyLenient: TextView
+    private lateinit var drawerVerifyModeRow: View
+    private lateinit var drawerBtnVerifyStrict: TextView
+    private lateinit var drawerBtnVerifyLenient: TextView
     private lateinit var drawerServerText: TextView
     private lateinit var btnExportLogDrawer: TextView
     private lateinit var btnCloseDrawer: ImageButton
@@ -159,6 +173,26 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     private var fileName = ""
     private var fileSize = 0L
     private var fileInfoSent = false
+    // ---- Issue #18：片源 Quick Hash 缓存（选片后后台计算；播放器 READY 时若哈希未就绪先占位，就绪后补发） ----
+    private var fileHash = ""
+    private var hashPendingForUri: Uri? = null
+    private var hashJob: Job? = null
+    private var fileInfoAwaitingHash = false
+    private val sentFileInfoKeys = mutableSetOf<String>()
+    // 房间级片源校验状态（hello / members 下发）与成员片源一致性。
+    private var verifyState = RoomVerifyState()
+    // ---- Issue #16：房内换片（不离开房间、不断开语音） ----
+    // pickingVideoInRoom=true 表示正在用系统文件选择器选新视频：这期间 onStop 不能做
+    // "切后台本机暂停"（那会断开 LiveKit 语音并把房间同步挂起），回前台也不弹复位/跟随。
+    private var pickingVideoInRoom = false
+    // 本次房内选片发出的是 switchVideo（true）还是 fileInfo（false）：用户选片时按决策规则定下。
+    private var pendingSwitchVideo = false
+    // 本次房内选片尚未完成首次上报（不论 switchVideo 还是 align fileInfo，哈希/READY 就绪后都走 sendInRoomSwitchReport）。
+    private var awaitingInRoomReport = false
+    // 已把最近一次上报（switchVideo / fileInfo）连同时长发给服务端；false 且 hash 已就绪时由 READY 补报。
+    private var switchInfoSent = false
+    // 房内换片时 setMediaItem 之后的 seek→0 / buffering 回调不算用户本地 seek / 暂停（不回发 seek/pause）。
+    private var pendingInRoomSwitch = false
     private var lastBuffering = false
     private var currentRoom = ""
     private var currentServer = ""
@@ -224,6 +258,66 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         fileSize = meta.second
         updateSelectedFileUi()
         clearFormError()
+        // Issue #18：选片即开始后台算 Quick Hash，尽量在进房/READY 前就绪。
+        startQuickHash(uri, meta.second)
+    }
+
+    /**
+     * Issue #16：房内换片专用文件选择器（不离开房间、不断开语音）。
+     *
+     * 选完新视频后：
+     *  1. 按 docs §13.5 决策（在替换本地状态之前用房间当前 verifyState / 成员判定）：
+     *     - 自己 pending/mismatch 且参考是别人建的 → 只发 fileInfo 对齐已有参考；
+     *     - 否则（自己 ok / 自己就是 refSwitcher / 房间无参考）→ 发 switchVideo。
+     *  2. 本地 ExoPlayer 直接 setMediaItem 换片（不 release、不重建、不 leaveRoom、不 resetVoiceState）。
+     *  3. 后台算 Quick Hash，就绪后发对应协议消息；duration 未知时先发 0，READY 后由
+     *     [sendInRoomSwitchReport] 补发 fileInfo 让服务端更新 refDuration（docs §13.3）。
+     */
+    private val inRoomVideoPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        pickingVideoInRoom = false
+        if (uri == null) return@registerForActivityResult
+        val pendingUri = uri
+        try {
+            contentResolver.takePersistableUriPermission(pendingUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Exception) {
+        }
+        val meta = queryFileMeta(pendingUri)
+        // ★ 决策必须在替换本地状态之前做：此刻 verifyState / members 还是"房间换片前"的状态。
+        val initiateSwitch = willInitiateRoomSwitch()
+        // 换片：清掉上一部片的哈希/时长/上报状态（旧片的 duration 不能带到新片上）。
+        hashJob?.cancel()
+        fileInfoSent = false
+        fileInfoAwaitingHash = false
+        fileHash = ""
+        hashPendingForUri = pendingUri
+        pendingSwitchVideo = initiateSwitch
+        awaitingInRoomReport = true
+        switchInfoSent = false
+        sentFileInfoKeys.clear()
+        fileUri = pendingUri
+        fileName = meta.first
+        fileSize = meta.second
+        updateSelectedFileUi()
+        updatePlayerChrome()
+        diagnostics.event(
+            "player",
+            "switch in-room initiate=${initiateSwitch} name=${fileName.ifBlank { "-" }} size=${fileSize} " +
+                "voice=${voiceActive || voiceConnecting} room=$currentRoom"
+        )
+        // 同一个 ExoPlayer 直接换媒体：绝不 release / 不重建 / 不离开房间 / 不动语音。
+        if (playerInitialized) {
+            pendingInRoomSwitch = true
+            player.playWhenReady = false
+            player.setMediaItem(MediaItem.fromUri(pendingUri))
+            player.prepare()
+            player.seekTo(0L)
+            updatePlaybackStateUi()
+            bufferingIndicator.visibility = if (isPlayerVisible) View.VISIBLE else View.GONE
+        }
+        startQuickHash(pendingUri, meta.second)
+        showNotice("正在切换视频「${fileName.ifBlank { "新视频" }}」…语音保持不断开")
     }
 
     private val micPermissionLauncher = registerForActivityResult(
@@ -399,6 +493,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         etRoom = findViewById(R.id.etRoom)
         etPass = findViewById(R.id.etPass)
         roomFields = findViewById(R.id.roomFields)
+        tvRoomLabel = findViewById(R.id.tvRoomLabel)
         btnTogglePassword = findViewById(R.id.btnTogglePassword)
         passwordContainer = findViewById(R.id.passwordContainer)
         advancedToggle = findViewById(R.id.advancedToggle)
@@ -429,6 +524,8 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         panelMembersList = findViewById(R.id.panelMembersList)
         fileWarningText = findViewById(R.id.fileWarningText)
         btnPortraitFullscreen = findViewById(R.id.btnPortraitFullscreen)
+        btnPanelSwitchVideo = findViewById(R.id.btnPanelSwitchVideo)
+        btnDrawerSwitchVideo = findViewById(R.id.btnDrawerSwitchVideo)
         btnLeaveRoom = findViewById(R.id.btnLeaveRoom)
         panelServerText = findViewById(R.id.panelServerText)
         membersDrawer = findViewById(R.id.membersDrawer)
@@ -436,6 +533,12 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         drawerPanel = findViewById(R.id.drawerPanel)
         drawerSubtitle = findViewById(R.id.drawerSubtitle)
         drawerMembersList = findViewById(R.id.drawerMembersList)
+        panelVerifyModeRow = findViewById(R.id.panelVerifyModeRow)
+        panelBtnVerifyStrict = findViewById(R.id.panelBtnVerifyStrict)
+        panelBtnVerifyLenient = findViewById(R.id.panelBtnVerifyLenient)
+        drawerVerifyModeRow = findViewById(R.id.drawerVerifyModeRow)
+        drawerBtnVerifyStrict = findViewById(R.id.drawerBtnVerifyStrict)
+        drawerBtnVerifyLenient = findViewById(R.id.drawerBtnVerifyLenient)
         drawerServerText = findViewById(R.id.drawerServerText)
         btnExportLogDrawer = findViewById(R.id.btnExportLogDrawer)
         btnCloseDrawer = findViewById(R.id.btnCloseDrawer)
@@ -457,6 +560,12 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         btnExportLogHome.setOnClickListener { exportDiagnostics() }
         btnExportLogDrawer.setOnClickListener { exportDiagnostics() }
         btnPortraitFullscreen.setOnClickListener { setFullscreen(true) }
+        // Issue #16：房内换片入口（竖屏 / 平板右栏 + 全屏抽屉），不离开房间、不断开语音。
+        btnPanelSwitchVideo.setOnClickListener { launchInRoomVideoPicker() }
+        btnDrawerSwitchVideo.setOnClickListener {
+            closeMembersDrawer()
+            launchInRoomVideoPicker()
+        }
         btnLeaveRoom.setOnClickListener { confirmLeaveRoom() }
         btnUnlock.setOnClickListener { setLocked(false) }
         membersSummaryRow.setOnClickListener { toggleMembersExpanded() }
@@ -464,6 +573,11 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         drawerScrim.setOnClickListener { closeMembersDrawer() }
         btnCopyRoom.setOnClickListener { copyRoomCode() }
         roomCodeText.setOnClickListener { copyRoomCode() }
+        // Issue #18：校验模式切换（仅房主可操作，非房主点击给提示）。
+        panelBtnVerifyStrict.setOnClickListener { requestVerifyMode("strict") }
+        panelBtnVerifyLenient.setOnClickListener { requestVerifyMode("lenient") }
+        drawerBtnVerifyStrict.setOnClickListener { requestVerifyMode("strict") }
+        drawerBtnVerifyLenient.setOnClickListener { requestVerifyMode("lenient") }
         // 语音音量统一收口到播放控制条的音量弹层（与视频音量同一面板），抽屉不再保留旧滑杆。
     }
 
@@ -498,7 +612,9 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
                 homeCard.animate().alpha(1f).setDuration(120L).start()
             }.start()
         }
-        roomFields.visibility = if (isJoinMode) View.VISIBLE else View.GONE
+        // Issue #17：创建 / 加入两个 Tab 都显示房间名输入（创建时选填，加入时必填），只切文案。
+        roomFields.visibility = View.VISIBLE
+        updateRoomFieldLabels()
         btnJoin.text = getString(if (isJoinMode) R.string.action_join else R.string.action_create_start)
         tabCreate.setBackgroundResource(
             if (isJoinMode) R.drawable.bg_segment_unselected else R.drawable.bg_segment_selected
@@ -509,6 +625,12 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         tabCreate.setTextColor(getColor(if (isJoinMode) R.color.text_secondary else R.color.text_primary))
         tabJoin.setTextColor(getColor(if (isJoinMode) R.color.text_primary else R.color.text_secondary))
         updatePasswordToggleLabel()
+    }
+
+    /** Issue #17：按模式切换房间名输入框的 label/hint。 */
+    private fun updateRoomFieldLabels() {
+        tvRoomLabel.setText(if (isJoinMode) R.string.label_room_join else R.string.label_room_create)
+        etRoom.setHint(if (isJoinMode) R.string.hint_room_join else R.string.hint_room_create)
     }
 
     private fun togglePasswordField() {
@@ -557,12 +679,27 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
             showFormError("请先选择本地视频；房间里每个人都需要使用同一份片源")
             return
         }
-        val room = etRoom.text.toString().trim().uppercase()
-        if (isJoinMode && room.isEmpty()) {
-            showFormError("请输入朋友发来的房间码")
+        // Issue #17：自定义房间名（<= 6 个字符，中/英/数字）。
+        // 创建模式选填（留空由服务端随机生成），加入模式必填；两者都用 RoomCodeValidator 校验。
+        val roomRaw = etRoom.text.toString()
+        val room = RoomCodeValidator.normalize(roomRaw)
+        if (isJoinMode) {
+            if (room.isEmpty()) {
+                showFormError("请输入朋友发来的房间名")
+                etRoom.requestFocus()
+                return
+            }
+            if (!RoomCodeValidator.isValid(room)) {
+                showFormError(RoomCodeValidator.LENGTH_RULE)
+                etRoom.requestFocus()
+                return
+            }
+        } else if (room.isNotEmpty() && !RoomCodeValidator.isValid(room)) {
+            showFormError("自定义房间名不合法：${RoomCodeValidator.LENGTH_RULE}")
             etRoom.requestFocus()
             return
         }
+        val action = if (isJoinMode) "join" else "create"
         val server = normalizeServer(etServer.text.toString())
         if (server.isEmpty()) {
             showFormError("服务器地址不能为空，可在高级设置中填写")
@@ -572,6 +709,8 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
             return
         }
 
+        // 落盘规范化后的房间名（输入框也回填，让用户看到实际使用的值）
+        etRoom.setText(room)
         cfg.edit()
             .putString("server", server)
             .putString("name", name)
@@ -585,8 +724,20 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         hasJoinedRoom = false
         heartbeatStarted = false
         fileInfoSent = false
+        fileInfoAwaitingHash = false
+        // Issue #16：进房前清掉上一次会话（房内换片）残留的决策/上报状态。
+        pendingSwitchVideo = false
+        awaitingInRoomReport = false
+        switchInfoSent = false
+        pendingInRoomSwitch = false
+        sentFileInfoKeys.clear()
+        verifyState = RoomVerifyState()
         lastBuffering = false
         resetVoiceState()
+        // Issue #18：若选片时的哈希计算尚未完成或失败，这里重新触发一次（同一 uri 且已有哈希则复用）。
+        if (hashPendingForUri != uri && fileHash.isEmpty()) {
+            startQuickHash(uri, fileSize)
+        }
 
         hideKeyboard()
         setupPlayer(uri)
@@ -604,7 +755,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         startProgressTicker()
 
         engine = SyncEngine(server, name, this, this, diagnostics).also {
-            it.connect(if (isJoinMode) room.ifBlank { null } else null, etPass.text.toString())
+            it.connect(room.ifBlank { null }, etPass.text.toString(), action)
         }
     }
 
@@ -629,6 +780,163 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         fileText.text = fileName
         fileMeta.text = if (fileSize > 0) "${formatFileSize(fileSize)} · 已选择" else "已选择 · 点击可更换"
         fileAction.text = "更换"
+    }
+
+    /**
+     * Issue #18：在 Dispatchers.IO 上计算片源 Quick Hash（与 server computeQuickHash 同算法）。
+     * 结果写回 fileHash；若上报 fileInfo 时占位等待中，就绪后补发完整 fileInfo。
+     * 读取失败（哈希为空）也照样补发，确保不会卡住上报。
+     */
+    private fun startQuickHash(uri: Uri, fallbackSize: Long) {
+        fileHash = ""
+        hashPendingForUri = uri
+        hashJob?.cancel()
+        val resolver = applicationContext.contentResolver
+        hashJob = lifecycleScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    VideoQuickHash.compute(resolver, uri, fallbackSize)
+                }
+            } catch (e: Exception) {
+                diagnostics.event("hash", "computed failed uri=${uri.scheme} err=${e.message ?: "unknown"}")
+                null
+            }
+            if (fileUri != uri) return@launch
+            if (hashPendingForUri == uri) hashPendingForUri = null
+            if (result != null) {
+                fileHash = result.first
+                fileSize = result.second
+                diagnostics.event("hash", "computed size=${result.second} hash=${result.first.take(12)}…")
+                fileInfoAwaitingHash = true
+                updateSelectedFileUi()
+            } else {
+                fileInfoAwaitingHash = true
+                diagnostics.event("hash", "computed empty (fallback to empty hash)")
+            }
+            // Issue #16：房内换片选完新片 → 哈希就绪即按决策发 switchVideo / fileInfo
+            // （此时 duration 可能还是 0：switchVideo 仍会发，READY 后再补 fileInfo 更新 refDuration）。
+            if (awaitingInRoomReport || pendingSwitchVideo || (switchInfoSent && !fileInfoSent)) {
+                sendInRoomSwitchReport()
+                return@launch
+            }
+            sendFileInfoIfReady(forceResend = false)
+        }
+    }
+
+    private fun fileInfoKey(name: String, size: Long, hash: String): String = "$name|$size|$hash"
+
+    /** Issue #16：当前在房间里的 SyncEngine（未进房为 null）。 */
+    private fun syncEngine(): SyncEngine? = engine
+
+    /**
+     * 上报 fileInfo：需要 duration（播放器 READY）与 hash 都就绪。
+     * 若哈希仍在校验中，先不报，等 [startQuickHash] 回调后补发；哈希失败则用空哈希上报不阻塞。
+     */
+    private fun sendFileInfoIfReady(forceResend: Boolean) {
+        val e = engine ?: return
+        if (!playerInitialized) return
+        val duration = player.duration / 1000.0
+        if (duration <= 0.0) return
+        val stillComputing = hashPendingForUri != null
+        if (stillComputing && !fileInfoAwaitingHash) return
+        val key = fileInfoKey(fileName, fileSize, fileHash)
+        if (!forceResend && key in sentFileInfoKeys) return
+        sentFileInfoKeys.add(key)
+        fileInfoSent = true
+        e.sendFileInfo(fileName, duration, fileSize, fileHash)
+    }
+
+    /**
+     * Issue #16：房内换片的上报（不离开房间、不断开语音）。
+     *  - 哈希未就绪 → 等 [startQuickHash] 回调再调；
+     *  - 还没发过 → 按选片时的决策：pendingSwitchVideo=true 发 switchVideo（duration 可能为 0），
+     *    否则发 fileInfo 对齐房间已有参考（pending/mismatch → ok/mismatch）；
+     *  - 已发过但当时 duration 未知（或 hash 后到）且现在 duration>0 → 补发 fileInfo：
+     *    switchVideo 发起者补报会更新房间参考的 refDuration/refHash（docs §13.3），不改变 refSwitcher。
+     */
+    private fun sendInRoomSwitchReport() {
+        val e = engine
+        if (e == null || !roomConnected) {
+            // 断线重连后由 hello → replayFileInfoIfPending 用最近一次片源信息恢复，这里只保留状态。
+            return
+        }
+        if (hashPendingForUri == fileUri) return
+        val duration = if (playerInitialized) (player.duration / 1000.0).coerceAtLeast(0.0) else 0.0
+        val durationReady = duration > 0.0 && !duration.isNaN() && !duration.isInfinite()
+        val safeDuration = if (durationReady) duration else 0.0
+        if (!switchInfoSent) {
+            switchInfoSent = true
+            awaitingInRoomReport = false
+            if (pendingSwitchVideo) {
+                pendingSwitchVideo = false
+                e.sendSwitchVideo(fileName, safeDuration, fileSize, fileHash)
+                if (durationReady) fileInfoSent = true
+                diagnostics.event(
+                    "player",
+                    "send switchVideo name=$fileName dur=$safeDuration size=$fileSize hashLen=${fileHash.length}"
+                )
+                showNotice(getString(R.string.notice_video_switched_in_room, fileName.ifBlank { "新视频" }))
+            } else {
+                if (durationReady) fileInfoSent = true
+                e.sendFileInfo(fileName, safeDuration, fileSize, fileHash)
+                sentFileInfoKeys.add(fileInfoKey(fileName, fileSize, fileHash))
+                diagnostics.event(
+                    "player",
+                    "send fileInfo(align) name=$fileName dur=$safeDuration size=$fileSize hashLen=${fileHash.length}"
+                )
+                showNotice(getString(R.string.notice_video_switched_aligned, fileName.ifBlank { "新视频" }))
+            }
+            return
+        }
+        // 已发过 switchVideo 但当时 duration 未知（或哈希后到）：READY / 哈希就绪后补报完整 fileInfo。
+        val last = e.lastFileInfoReply() ?: return
+        val missingDuration = last.duration <= 0.0 && durationReady
+        val missingHash = last.fileHash != fileHash
+        if (!missingDuration && !missingHash) return
+        val dur = if (durationReady) safeDuration else last.duration
+        fileInfoSent = true
+        e.sendFileInfo(fileName, dur, fileSize, fileHash)
+        sentFileInfoKeys.add(fileInfoKey(fileName, fileSize, fileHash))
+        diagnostics.event(
+            "player",
+            "follow-up fileInfo name=$fileName dur=$dur size=$fileSize hashLen=${fileHash.length}"
+        )
+    }
+
+    private fun requestVerifyMode(mode: String) {
+        val myName = etName.text.toString().trim()
+        val e = engine
+        if (e == null || !roomConnected) {
+            showNotice("连接房间后才能修改校验模式")
+            return
+        }
+        if (verifyState.host != myName || myName.isEmpty()) {
+            showNotice(getString(R.string.verify_mode_host_only_hint))
+            return
+        }
+        if (verifyState.verifyMode == mode) return
+        e.sendRoomConfig(mode)
+    }
+
+    /** 把房间级校验状态渲染到两个面板的切换条上（仅房主可点，非房主置灰）。 */
+    private fun renderVerifyModeToggles() {
+        val myName = etName.text.toString().trim()
+        val isHost = verifyState.host.isNotEmpty() && verifyState.host == myName
+        val lenient = verifyState.verifyMode == "lenient"
+        fun style(strictBtn: TextView, lenientBtn: TextView) {
+            strictBtn.background = ContextCompat.getDrawable(this, if (!lenient) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected)
+            lenientBtn.background = ContextCompat.getDrawable(this, if (lenient) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected)
+            strictBtn.setTextColor(getColor(if (!lenient) R.color.text_primary else R.color.text_secondary))
+            lenientBtn.setTextColor(getColor(if (lenient) R.color.text_primary else R.color.text_secondary))
+            strictBtn.isEnabled = isHost
+            lenientBtn.isEnabled = isHost
+            strictBtn.alpha = if (isHost) 1f else 0.55f
+            lenientBtn.alpha = if (isHost) 1f else 0.55f
+        }
+        style(panelBtnVerifyStrict, panelBtnVerifyLenient)
+        style(drawerBtnVerifyStrict, drawerBtnVerifyLenient)
+        panelVerifyModeRow.visibility = if (roomConnected) View.VISIBLE else View.GONE
+        drawerVerifyModeRow.visibility = if (roomConnected) View.VISIBLE else View.GONE
     }
 
     private fun queryFileMeta(uri: Uri): Pair<String, Long> {
@@ -818,7 +1126,9 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
             val e = engine
             if (isPlaying) {
                 e?.onLocalPlay()
-            } else if (!player.playWhenReady) {
+            } else if (!player.playWhenReady && !pendingInRoomSwitch) {
+                // 房内换片时 playWhenReady=false 引起的"停止播放"不是用户点暂停：不上报 pause。
+                // （dir=true 的 pause→play 转换也不会走到这里；远端 switchVideo 的归零由 SyncEngine 自己 suppress。）
                 e?.onLocalPause()
             }
             updatePlaybackStateUi()
@@ -831,14 +1141,22 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
                 diagnostics.event("playback", "buffering=$buffering")
                 lastBuffering = buffering
                 bufferingIndicator.visibility = if (buffering && isPlayerVisible) View.VISIBLE else View.GONE
-                engine?.onBufferingChanged(buffering)
+                // 换片瞬间 setMediaItem 的缓冲不算成员状态变化（别把缓冲广播给房间）。
+                if (!pendingInRoomSwitch) engine?.onBufferingChanged(buffering)
                 if (!buffering) updatePlaybackStateUi()
             }
             if (playbackState == Player.STATE_READY) {
+                pendingInRoomSwitch = false
                 engine?.onPlayerReady()
-                if (!fileInfoSent && player.duration > 0) {
-                    fileInfoSent = true
-                    engine?.sendFileInfo(fileName, player.duration / 1000.0)
+                if (player.duration > 0) {
+                    // Issue #16：房内换片 READY 后按决策发 switchVideo / fileInfo（哈希未就绪则等哈希回调），
+                    // 或在 duration=0 发出 switchVideo 后补发 fileInfo 更新 refDuration。
+                    if (awaitingInRoomReport || switchInfoSent || pendingSwitchVideo) {
+                        sendInRoomSwitchReport()
+                    } else {
+                        // Issue #18：携带 size / fileHash 上报；哈希仍在算时先挂起，就绪后补发。
+                        sendFileInfoIfReady(forceResend = false)
+                    }
                 }
                 updatePlaybackStateUi()
             }
@@ -855,7 +1173,12 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
                     "position discontinuity seek ${oldPosition.positionMs / 1000.0} -> " +
                         "${newPosition.positionMs / 1000.0}"
                 )
-                engine?.onLocalSeek(newPosition.positionMs / 1000.0)
+                // 换片瞬间 seek→0 是本地动作，不是用户拖进度，不要上报 seek 把房间/对方拉走。
+                // （远端 switchVideo 的暂停/归零由 SyncEngine 自己 suppress(800) + 直接调 player.seekTo，
+                //   不经过这里；这里只挡本地 setMediaItem 之后的那一次 discontinuity。）
+                if (!pendingInRoomSwitch) {
+                    engine?.onLocalSeek(newPosition.positionMs / 1000.0)
+                }
                 if (playerInitialized) {
                     playerControl.updateProgress(
                         newPosition.positionMs,
@@ -947,6 +1270,8 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
             engine?.startHeartbeat()
         }
 
+        // Issue #17：服务端在 action=join 时绝不会自动建房（不存在会返回 joinError），
+        // 这里的临时建房兜底只对旧客户端/自动重连（省略 action）生效。
         if (created && isJoinMode && pendingRequestedRoom.isNotBlank() && !reconnected) {
             showBlocker(
                 "没有加入朋友的房间",
@@ -976,10 +1301,17 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         }
     }
 
+    /**
+     * Issue #17：服务端 joinError（如「房间已存在，请换一个房间名或改为加入房间」「房间不存在，请检查房间名是否正确」）。
+     * 回到首页大厅并把原因展示在表单错误条里，避免停在连接中/播放页形成卡死状态。
+     */
     override fun onJoinError(msg: String) {
         diagnostics.event("session", "join error: $msg")
-        leaveRoom()
-        showBlocker("没有加入房间", msg)
+        mainHandler.post {
+            if (!isPlayerVisible) return@post
+            leaveRoom()
+            showFormError(msg)
+        }
     }
 
     override fun onDisconnected() {
@@ -1001,6 +1333,145 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     override fun onMembers(members: List<MemberInfo>) {
         this.members = members
         renderMembers()
+        renderFileMismatchBanner()
+        renderVerifyModeToggles()
+    }
+
+    /**
+     * Issue #18：hello / members 携带房主、校验模式、参考片源与成员一致性。
+     * Issue #16：还携带片源世代 videoEpoch 与最近切换者 refSwitcher。
+     * 这里只更新本地状态并刷新 UI；真正的拦截判定在 SyncEngine 内完成。
+     */
+    override fun onVerifyStateChanged(state: RoomVerifyState, members: List<MemberInfo>) {
+        verifyState = state
+        this.members = members
+        renderVerifyModeToggles()
+        renderFileMismatchBanner()
+    }
+
+    /**
+     * Issue #16：其他成员发了 switchVideo（sync{reason:"switchVideo"}）。
+     * SyncEngine 已把本地播放器暂停并归零、清掉待选的复位/跟随；WebSocket 与 LiveKit 语音都不动。
+     * 这里立即提示 + 刷新横幅，引导用户选对应视频（选完只发 fileInfo 对齐）。
+     */
+    override fun onRemoteVideoSwitched(operator: String, file: String, videoEpoch: Int) {
+        diagnostics.event("signaling", "remote video switched op=$operator file=$file epoch=$videoEpoch")
+        if (playerInitialized) {
+            player.playWhenReady = false
+            updatePlaybackStateUi()
+        }
+        // 错误色提示（复用 notice pill 但用 error 色标出这是一次"必须处理"的房间变更）。
+        showNoticePill(
+            if (operator.isNotBlank()) "$operator 切换了新视频「${file.ifBlank { "新视频" }}」，请选择对应视频（语音保持不断开）"
+            else "房间切换了新视频「${file.ifBlank { "新视频" }}」，请选择对应视频",
+            getColor(R.color.error),
+            4_000L
+        )
+        renderMembers()
+        renderFileMismatchBanner()
+    }
+
+    /**
+     * Issue #18：本机播放 / 跟随远端播放被片源校验拦截，或服务端自动暂停 / 拦截 play 时回调。
+     * 强制暂停并明确提示；横幅由 [renderFileMismatchBanner] 持续展示。
+     */
+    override fun onFileMismatchBlocked(reason: String) {
+        diagnostics.event("file", "blocked: $reason")
+        if (playerInitialized && player.playWhenReady) {
+            player.playWhenReady = false
+        }
+        updatePlaybackStateUi()
+        renderFileMismatchBanner()
+        showNoticePill(reason, getColor(R.color.error), 3_500L)
+    }
+
+    /** 顶部提示条（notice pill）：普通提示用默认文字色，错误/换片通知用错误色并多停留一会儿。 */
+    private fun showNoticePill(text: String, color: Int, durationMs: Long) {
+        mainHandler.removeCallbacks(noticeHide)
+        noticePill.animate().cancel()
+        noticePill.text = text
+        noticePill.setTextColor(color)
+        noticePill.visibility = View.VISIBLE
+        noticePill.alpha = 0f
+        noticePill.animate().alpha(1f).setDuration(120L).start()
+        mainHandler.postDelayed(noticeHide, durationMs)
+    }
+
+    /** Issue #16：自己那一行是否"待选新片"（换片后房间 videoEpoch 已前进、本机还没对齐）。 */
+    private fun isSelfPendingSwitch(): Boolean {
+        val myName = syncEngine()?.selfName() ?: etName.text.toString().trim()
+        if (myName.isEmpty()) return false
+        val self = members.firstOrNull { it.name.trim() == myName } ?: return false
+        return self.fileMatch.equals("pending", ignoreCase = true)
+    }
+
+    /** Issue #16：用户选好新片后发给房间的是 switchVideo（true）还是只发 fileInfo 对齐（false）。 */
+    private fun willInitiateRoomSwitch(): Boolean {
+        val e = engine
+        if (e == null || !roomConnected) return true
+        // 自己就是最近一次换片的发起者（尚未被刷新成 ok）→ 再次选片视为"发起换片"
+        if (verifyState.refSwitcher.trim().isNotEmpty() && verifyState.refSwitcher.trim() == e.selfName().trim()) return true
+        return e.shouldInitiateRoomSwitch()
+    }
+
+    /** Issue #18 / #16：片源不一致横幅（位于 PlayerControlOverlay 内、非全屏 / 全屏都始终可见）。 */
+    private fun renderFileMismatchBanner() {
+        if (!::playerControl.isInitialized) return
+        val e = engine ?: return run {
+            playerControl.setFileMismatchBanner(false)
+        }
+        if (!e.isPlayBlockedByFileMismatch()) {
+            playerControl.setFileMismatchBanner(false)
+            return
+        }
+        val bad = e.mismatchedMembers()
+        val names = bad.joinToString("、") { m ->
+            val tag = when (m.fileMatch) {
+                "pending" -> "待校验"
+                else -> "不一致"
+            }
+            "${m.name}($tag)"
+        }
+        val refName = verifyState.refFile.substringAfterLast('/').substringAfterLast('\\')
+        // Issue #16：房间已被某成员 switchVideo（videoEpoch > 1）且自己还是 pending（待选新片）→
+        // 优先明确告诉用户"谁换成了什么视频，请选对应视频（语音不断开）"，按钮变「选择匹配视频」。
+        if (verifyState.videoEpoch > 1 && isSelfPendingSwitch()) {
+            val switcher = verifyState.refSwitcher.trim()
+            val title = if (switcher.isNotEmpty() && refName.isNotBlank()) {
+                getString(R.string.file_switched_banner_format, switcher, refName)
+            } else if (refName.isNotBlank()) {
+                getString(R.string.file_switched_banner_fallback, refName)
+            } else {
+                getString(R.string.switch_video_switched_title)
+            }
+            val detail = buildString {
+                append("校验模式：").append(verifyState.verifyModeLabel())
+                if (names.isNotBlank()) append("\n").append(names)
+            }
+            playerControl.setFileMismatchBanner(
+                true,
+                title,
+                detail,
+                getString(R.string.file_mismatch_banner_pick_match)
+            )
+            return
+        }
+        val refPart = if (refName.isNotBlank()) {
+            "参考片源：$refName"
+        } else {
+            "参考片源已建立"
+        }
+        val detail = buildString {
+            append("校验模式：").append(verifyState.verifyModeLabel())
+            append(" · ").append(refPart)
+            if (names.isNotBlank()) append("\n").append(names)
+        }
+        playerControl.setFileMismatchBanner(
+            true,
+            getString(R.string.file_mismatch_banner_title),
+            detail,
+            getString(R.string.file_mismatch_banner_action)
+        )
     }
 
     override fun onNotice(text: String) {
@@ -1272,10 +1743,53 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         if (player.playWhenReady) {
             player.pause()
         } else {
+            // Issue #18：有成员片源不一致 / 待校验时拦截起播（保持暂停并提示，不发 play）。
+            val engine = this.engine
+            if (engine != null && engine.isPlayBlockedByFileMismatch()) {
+                val reason = engine.playBlockReason() ?: getString(R.string.file_mismatch_banner_title)
+                if (player.isPlaying) player.pause()
+                updatePlaybackStateUi()
+                renderFileMismatchBanner()
+                onFileMismatchBlocked(reason)
+                mainHandler.post { renderMembers() }
+                return
+            }
             if (player.playbackState == Player.STATE_ENDED) player.seekTo(0L)
             player.play()
         }
         updatePlaybackStateUi()
+    }
+
+    /**
+     * Issue #16：横幅上的「更换片源 / 选择匹配视频」与顶栏「切换视频」。
+     * 房内换片：不离开房间、不断开语音，直接打开房内文件选择器（pickingVideoInRoom=true 期间
+     * onStop 不会做切后台本机暂停，WS 与 LiveKit 语音全程不断）。
+     */
+    override fun onChangeFile() {
+        launchInRoomVideoPicker()
+    }
+
+    /** Issue #16：顶栏「切换视频」按钮（全屏 / 非全屏都可用）。 */
+    override fun onSwitchVideo() {
+        launchInRoomVideoPicker()
+    }
+
+    /** 打开房内换片用的系统文件选择器（OpenDocument，video 类型）。 */
+    private fun launchInRoomVideoPicker() {
+        if (pickingVideoInRoom) return
+        diagnostics.event(
+            "player",
+            "open in-room video picker room=$currentRoom voice=${voiceActive || voiceConnecting} " +
+                "lifecycle=$playbackLifecycle"
+        )
+        pickingVideoInRoom = true
+        try {
+            inRoomVideoPicker.launch(arrayOf("video/*"))
+        } catch (e: Exception) {
+            pickingVideoInRoom = false
+            diagnostics.event("player", "in-room video picker failed: ${e.message ?: "unknown"}")
+            showNotice("无法打开文件选择器，请稍后重试")
+        }
     }
 
     override fun onSeekRelative(deltaSeconds: Int) {
@@ -1584,6 +2098,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         playerControl.setPanelOpen(true)
         updateDrawerWidth(playerScreen.width.coerceAtLeast(dp(320)))
         renderMembers()
+        renderVerifyModeToggles()
         membersDrawer.visibility = View.VISIBLE
         membersDrawer.alpha = 0f
         drawerPanel.translationX = dp(36).toFloat()
@@ -1656,8 +2171,24 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
             drawerMembersList.addView(buildMemberRow(member))
         }
 
+        // Issue #18：房间级换源判定（有参考片源时，任一成员不是 ok 就提示 + 横幅）；
+        // 另保留旧版"时长差异"提示（无参考片源时的兼容提示）。
+        val blocked = engine?.isPlayBlockedByFileMismatch() == true
         val durations = members.map { it.duration }.filter { it > 0.0 }
-        if (durations.size >= 2 && (durations.max() - durations.min()) > 2.0) {
+        if (blocked) {
+            val bad = engine?.mismatchedMembers().orEmpty()
+            val parts = bad.joinToString("、") { m ->
+                val tag = when (m.fileMatch) {
+                    "pending" -> "待校验"
+                    else -> "不一致"
+                }
+                "${m.name}($tag)"
+            }
+            val refLine = if (verifyState.refFile.isNotBlank()) "参考片源：${verifyState.refFile}" else "参考片源已建立"
+            fileWarningText.text = "片源校验未通过，已暂停播放（当前模式：${verifyState.verifyModeLabel()}）\n" +
+                "$refLine\n$parts"
+            fileWarningText.visibility = View.VISIBLE
+        } else if (durations.size >= 2 && (durations.max() - durations.min()) > 2.0) {
             val detail = members
                 .filter { it.duration > 0.0 }
                 .joinToString(" · ") { "${it.name} ${formatDurationSeconds(it.duration)}" }
@@ -1666,10 +2197,17 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         } else {
             fileWarningText.visibility = View.GONE
         }
+        renderFileMismatchBanner()
+        renderVerifyModeToggles()
         applyTabletChrome()
     }
 
+    /**
+     * Issue #18：成员行 = 状态点 + 房主徽标 + 昵称（你）+ 片源文件名 + 一致性（✓ 一致 / ✗ 不一致 / … 待校验）+ 时长。
+     * 面板与全屏抽屉共用同一实现。
+     */
     private fun buildMemberRow(member: MemberInfo): View {
+        val myName = etName.text.toString().trim()
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
@@ -1687,8 +2225,24 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         }
         row.addView(dot)
 
+        val host = member.isHost || (verifyState.host.isNotEmpty() && verifyState.host == member.name)
+        if (host) {
+            val badge = TextView(this).apply {
+                text = getString(R.string.verify_host_badge)
+                setTextColor(getColor(R.color.brand_light))
+                textSize = 10f
+                setBackgroundResource(R.drawable.bg_pill)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(8) }
+            }
+            row.addView(badge)
+        }
+
         val name = TextView(this).apply {
-            text = member.name + if (member.name == etName.text.toString().trim()) "（你）" else ""
+            text = member.name + if (member.name == myName) "（你）" else ""
             setTextColor(getColor(R.color.text_primary))
             textSize = 15f
             maxLines = 1
@@ -1697,6 +2251,43 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
                 .apply { marginStart = dp(10) }
         }
         row.addView(name)
+
+        // Issue #18：片源文件名与一致性状态（有参考片源后才展示一致性）。
+        val match = member.fileMatch
+        val showMatch = match.isNotEmpty() && (verifyState.hasReference() || engine?.hasReferenceFile() == true)
+        if (member.file.isNotBlank() || showMatch) {
+            val meta = member.file.substringAfterLast('/').substringAfterLast('\\')
+            val metaParts = ArrayList<String>()
+            if (meta.isNotBlank()) metaParts.add(meta)
+            if (showMatch) {
+                metaParts.add(
+                    when (match) {
+                        "ok" -> getString(R.string.verify_match_ok)
+                        "mismatch" -> getString(R.string.verify_match_mismatch)
+                        else -> getString(R.string.verify_match_pending)
+                    }
+                )
+            }
+            val metaView = TextView(this).apply {
+                text = metaParts.joinToString(" · ")
+                setTextColor(
+                    getColor(
+                        when {
+                            !showMatch -> R.color.text_hint
+                            match == "ok" -> R.color.success
+                            match == "mismatch" -> R.color.error
+                            else -> R.color.warning
+                        }
+                    )
+                )
+                textSize = 11f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(dp(110), LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { marginEnd = dp(8) }
+            }
+            row.addView(metaView)
+        }
 
         if (member.duration > 0.0) {
             val duration = TextView(this).apply {
@@ -1950,6 +2541,16 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         diagnostics.setContext(room = "")
         playerControl.setLocked(false)
         playerControl.resetTransientUi()
+        playerControl.setFileMismatchBanner(false)
+        verifyState = RoomVerifyState()
+        members = emptyList()
+        hashJob?.cancel()
+        // Issue #16：离房时把房内换片的临时状态一并清掉。
+        pickingVideoInRoom = false
+        pendingSwitchVideo = false
+        awaitingInRoomReport = false
+        switchInfoSent = false
+        pendingInRoomSwitch = false
         lockOverlay.visibility = View.GONE
         membersDrawer.visibility = View.GONE
         isDrawerOpen = false
@@ -2107,14 +2708,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
     private fun showNotice(text: String) {
         if (text.isBlank()) return
         diagnostics.event("notice", text)
-        mainHandler.removeCallbacks(noticeHide)
-        noticePill.animate().cancel()
-        noticePill.text = text
-        noticePill.setTextColor(getColor(R.color.text_primary))
-        noticePill.visibility = View.VISIBLE
-        noticePill.alpha = 0f
-        noticePill.animate().alpha(1f).setDuration(120L).start()
-        mainHandler.postDelayed(noticeHide, 2_200L)
+        showNoticePill(text, getColor(R.color.text_primary), 2_200L)
     }
 
     // ======================== 生命周期与调试入口 ========================
@@ -2140,6 +2734,7 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         fileName = f.name
         fileSize = f.length()
         updateSelectedFileUi()
+        startQuickHash(Uri.fromFile(f), fileSize)
         debugAutoplay = intent?.getBooleanExtra("autoplay", false) == true
         if (intent?.getBooleanExtra("autojoin", false) == true) {
             fileCard.post { tryJoin() }
@@ -2183,7 +2778,9 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
 
     override fun onStart() {
         super.onStart()
-        diagnostics.event("lifecycle", "onStart; multiWindow=$isInMultiWindowMode")
+        diagnostics.event("lifecycle", "onStart; multiWindow=$isInMultiWindowMode picking=$pickingVideoInRoom")
+        // Issue #16：从系统文件选择器回来时 playbackLifecycle 仍是 NORMAL，不会 pop「复位/跟随」，
+        // WS 房间连接与 LiveKit 语音也从未断开。
         if (isPlayerVisible && playbackLifecycle == PlaybackLifecycle.BACKGROUND_LOCAL_PAUSE) {
             enterForegroundAlign()
         }
@@ -2208,9 +2805,16 @@ class MainActivity : AppCompatActivity(), SyncEngine.Listener, SyncEngine.Player
         diagnostics.event(
             "lifecycle",
             "onStop; multiWindow=$isInMultiWindowMode voice=$voiceEnabled " +
-                "lifecycle=$playbackLifecycle"
+                "lifecycle=$playbackLifecycle picking=$pickingVideoInRoom"
         )
         if (!isPlayerVisible) return
+        // ★ Issue #16：正在用系统文件选择器做房内换片（Android SAF 会让 Activity 走 onStop/onStart）。
+        // 这时不做"切后台本机暂停"：不断开 LiveKit 语音、不挂起房间同步、不写切出位置、不暂停播放器，
+        // 选择器打开期间房间连接与语音全程保持不断；选完后继续换片。
+        if (pickingVideoInRoom) {
+            diagnostics.event("lifecycle", "onStop skipped background pause: in-room video picker open")
+            return
+        }
         enterBackgroundLocalPause()
     }
 

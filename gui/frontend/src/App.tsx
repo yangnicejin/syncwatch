@@ -19,9 +19,11 @@ import {
   Seek,
   SetAlwaysOnTop,
   SetRate,
+  SetVerifyMode,
   SetVideoRect,
   SetVolume,
   ShowVideoHost,
+  SwitchVideo,
   ToggleFullscreen,
   TogglePlay,
 } from '../wailsjs/go/main/App'
@@ -40,11 +42,26 @@ import { requestMicPermission } from './voice'
 import { VoiceCallControl } from './VoiceCallControl'
 import { IDLE_HIDE_MS, canAutoHide, shouldHideControls, shouldHideCursor } from './idle-ui'
 import type { IdleContext } from './idle-ui'
+import {
+  MAX_ROOM_CODE_LEN, filterRoomCodeChars, normalizeRoomCode, roomCodeLength, validateRoomCode,
+} from './room-code'
+// Issue #18：片源一致性纯逻辑（与 server/main.go、gui/app.go 同口径；node --test 可直接覆盖）
+import {
+  badMembers as verifyBadMembers, isHost as verifyIsHost, isHostMember, isSwitchWaiting, memberMatch,
+  playBlockReason as verifyPlayBlockReason, selfMismatched as verifySelfMismatched, switchActionLabel, verifyModeLabel,
+} from './verify'
+import type { VerifyMode } from './verify'
 
 type Page = 'home' | 'create' | 'join' | 'player'
 type Panel = null | 'members' | 'settings' | 'logs'
 
-type Member = { name: string; state: string; file?: string; duration?: number; online: boolean }
+// Issue #18：成员带片源一致性字段（fileMatch: ok / mismatch / pending、isHost、fileHash、size）。
+type Member = {
+  name: string; state: string; file?: string; duration?: number; online: boolean
+  size?: number; fileHash?: string; fileMatch?: string; isHost?: boolean
+  /** Issue #16：成员最近一次对齐的房间片源世代 */
+  videoEpoch?: number
+}
 type Video = { path: string; name: string; size: number }
 type Notice = { id: number; text: string; kind: 'info' | 'warn' | 'error' }
 
@@ -105,11 +122,29 @@ export default function App() {
   const [name, setName] = useState('')
   const [video, setVideo] = useState<Video | null>(null)
   const [roomInput, setRoomInput] = useState('')
+  // issue #17：创建页的可选「自定义房间名」（留空 = 服务器随机生成 6 位码）
+  const [customRoom, setCustomRoom] = useState('')
   const [password, setPassword] = useState('')
 
   const [room, setRoom] = useState('')
   const [conn, setConn] = useState('idle')
   const [members, setMembers] = useState<Member[]>([])
+  // Issue #18：房间级校验信息（房主 / 校验模式 / 参考片源）与"我"的昵称。
+  // 一旦房间有参考片源（refHash 或 refDuration > 0）且任一在线成员 fileMatch != ok，
+  // 播放被拦截（与服务端/Go 侧双拦截口径一致）。
+  const [host, setHost] = useState('')
+  const [verifyMode, setVerifyModeState] = useState('strict')
+  const [refFile, setRefFile] = useState('')
+  const [refDuration, setRefDuration] = useState(0)
+  const [refHash, setRefHash] = useState('')
+  // Issue #16：房间片源世代 / 最近一次切换参考片源的人（hello / members 下发）
+  const [videoEpoch, setVideoEpoch] = useState(0)
+  const [refSwitcher, setRefSwitcher] = useState('')
+  const [myName, setMyName] = useState('')
+  const [mismatchNotice, setMismatchNotice] = useState('')
+  // Issue #16：收到别人 switchVideo 通知后的醒目横幅（由 room:videoSwitched 写入，选片成功后清掉）
+  const [switchNotice, setSwitchNotice] = useState<{ operator: string; file: string; videoEpoch: number } | null>(null)
+  const switchNoticeTimer = useRef<number>(0)
   const [pos, setPos] = useState(0)
   const [dur, setDur] = useState(0)
   const [paused, setPaused] = useState(true)
@@ -149,6 +184,9 @@ export default function App() {
   const seekTimer = useRef<number>(0)
   // 本次点的是"加入"还是"创建"，用来判断 hello.created 是否意味着进错房间
   const joinAttempt = useRef('')
+  // issue #17：IME 合成状态（composing=正在拼音；justEnded=合成刚结束、等吞掉紧随的 input）
+  const roomIme = useRef({ composing: false, justEnded: false })
+  const customRoomIme = useRef({ composing: false, justEnded: false })
 
   const toast = useCallback((text: string, kind: Notice['kind'] = 'info') => {
     const id = ++noticeId.current
@@ -158,6 +196,11 @@ export default function App() {
 
   // 语音子系统的唯一入口（T03）。所有 UI 分支只读 voice.voiceUiVisible()，
   // 本文件不再出现 "if (voiceCfg)" 这类散落判断（§7.5）。
+  // 当前昵称的 ref：事件回调里不用依赖 name 的重订阅，也能拿到「我是谁」
+  const myNameRef = useRef('')
+  const nameRef = useRef('')
+  useEffect(() => { myNameRef.current = (myName || name).trim(); nameRef.current = name }, [myName, name])
+
   const voice = useVoice({ active: page === 'player', toast })
   const vis = voice.voiceUiVisible()
   // 会话读写口（设备切换用）。它是稳定引用，放进 effect 依赖里不会让设备列表反复重列。
@@ -446,9 +489,9 @@ export default function App() {
         await SaveConfig({ name: nm, lastVideo: d.video } as any)
         if (d.room === 'new') {
           joinAttempt.current = ''
-          await CreateRoom(nm, '')
+          await CreateRoom('', nm, '')
         } else if (d.room) {
-          joinAttempt.current = d.room
+          joinAttempt.current = normalizeRoomCode(d.room)
           setRoomInput(d.room)
           await JoinRoom(d.room, nm, '')
         }
@@ -477,6 +520,33 @@ export default function App() {
     EventsOn('host:error', (m: string) => setError(String(m)))
   }, [])
 
+  // Issue #18：把 hello / members 的房间级校验信息写进状态（稳定引用，可放进 effect 依赖）。
+  const applyRoomMeta = useCallback((d: any) => {
+    if (!d) return
+    if (typeof d.host === 'string') setHost(d.host)
+    if (typeof d.verifyMode === 'string' && d.verifyMode) {
+      setVerifyModeState(d.verifyMode === 'lenient' ? 'lenient' : 'strict')
+    }
+    if (typeof d.refFile === 'string') setRefFile(d.refFile)
+    if (typeof d.refDuration === 'number') setRefDuration(d.refDuration)
+    if (typeof d.refHash === 'string') setRefHash(d.refHash)
+    // Issue #16：片源世代 / 最近切换者（hello / members / GetState 都带）
+    if (typeof d.videoEpoch === 'number') setVideoEpoch(d.videoEpoch)
+    if (typeof d.refSwitcher === 'string') setRefSwitcher(d.refSwitcher)
+  }, [])
+
+  /** Issue #16：收到远端 switchVideo 通知后展示醒目横幅（语音/连接不断开） */
+  const showSwitchNotice = useCallback((d: any) => {
+    const operator = String(d?.operator || '有成员')
+    const file = String(d?.file || '')
+    const epoch = typeof d?.videoEpoch === 'number' ? d.videoEpoch : 0
+    setSwitchNotice({ operator, file, videoEpoch: epoch })
+    toast(`${operator} 切换了新视频${file ? `「${file}」` : ''}，请选择对应本地视频（语音保持不断开）`, 'warn')
+    window.clearTimeout(switchNoticeTimer.current)
+    // 横幅保留较久：等用户真正选完片（fileMatch 变 ok）或超时才消失，避免一闪而过
+    switchNoticeTimer.current = window.setTimeout(() => setSwitchNotice(null), 45000)
+  }, [toast])
+
   // 房间与播放器事件
   useEffect(() => {
     const offs = [
@@ -487,6 +557,11 @@ export default function App() {
         setPage('player')
         setBusy(false)
         if (Array.isArray(d?.members)) setMembers(d.members)
+        // Issue #18：hello 携带房主 / 校验模式 / 参考片源
+        applyRoomMeta(d)
+        // 记住「我是谁」：hello 回来时昵称输入框 / 调试入口可能还没回填，用 nameRef 兜底
+        const me = (myNameRef.current || nameRef.current || '').trim()
+        if (me) setMyName(me)
 
         if (d?.again) {
           // 断线重连回来的 hello：不要再说"已加入房间"
@@ -496,11 +571,14 @@ export default function App() {
         }
         const asked = joinAttempt.current
         joinAttempt.current = ''
-        if (asked && (d?.created || String(asked).toUpperCase() !== code)) {
-          // 填了房间码，服务器却新建了房间 —— 说明这个码在**这台服务器**上不存在。
-          // 房间码打错、房间已过期、或者两个人连的根本不是同一台服务器，都会走到这里。
-          // 这种时候界面必须挡住用户，否则两边都显示"已连接"，却谁也看不到谁。
+        // issue #17：服务端现在对 join 不存在的房间会直接回 joinError（不会静默新建），
+        // 所以 d.created 只可能是「按你的要求新建的」。这里保留 joinAttempt 的兜底：
+        // 万一对面的服务器是旧版依然自动新建，界面仍要挡住用户，别让他以为进对了房间。
+        if (asked && (d?.created || normalizeRoomCode(asked) !== normalizeRoomCode(code))) {
           setJoinWarn({ room: code, server })
+        } else if (d?.hint) {
+          // Go 侧提示（例如旧版服务器下「创建」撞到同名房间被静默加入）
+          toast(String(d.hint), 'warn')
         } else if (d?.created) {
           toast(`已创建房间 ${code}，把房间码发给朋友`)
         } else {
@@ -508,6 +586,11 @@ export default function App() {
         }
       }),
       EventsOn('room:state', (d: any) => {
+        if (d?.reason === 'fileMismatch') {
+          // Issue #18：服务端因片源不一致自动暂停/回弹，给出明确提示（不走普通"X 暂停了"）
+          toast('片源不一致，服务器已自动暂停播放', 'warn')
+          return
+        }
         if (d?.operator) {
           if (d.reason === 'forceSeek') {
             toast(`服务器已纠正你的播放进度到 ${fmtTime(d.position)}`, 'warn')
@@ -518,12 +601,43 @@ export default function App() {
         }
       }),
       EventsOn('room:members', (m: any) => {
-        if (Array.isArray(m)) setMembers(m)
+        // Issue #18：members 事件现在是 {members, host, verifyMode, refFile, refSize, refDuration, refHash}
+        // Issue #16：还带 videoEpoch / refSwitcher
+        if (Array.isArray(m)) {
+          setMembers(m) // 兼容旧载荷
+        } else if (m && Array.isArray(m.members)) {
+          setMembers(m.members)
+          applyRoomMeta(m)
+        }
+      }),
+      EventsOn('room:videoSwitched', (d: any) => {
+        // Issue #16：别的成员发起了 switchVideo（房间已重置 paused@0，自己变 pending）
+        // 只提示 + 引导选片；不断开语音/连接
+        showSwitchNotice(d)
+      }),
+      EventsOn('room:mismatch', (d: any) => {
+        // Issue #18：Go 侧双拦截 / 服务端自动暂停的统一提示
+        const reason = String(d?.reason || '片源校验未通过，无法播放')
+        setMismatchNotice(reason)
+        toast(reason, 'error')
       }),
       EventsOn('room:notice', (t: string) => toast(String(t))),
-      EventsOn('room:error', (e: string) => {
+      EventsOn('room:error', (e: any) => {
+        // 表单页尚未切到播放页：错误要显示在表单的错误框里（joinError 也走这里）。
+        joinAttempt.current = ''
         setBusy(false)
-        setError(String(e))
+        const msg = String(typeof e === 'string' ? e : (e?.message ?? e ?? ''))
+        // Issue #18：片源校验类错误（FILE_MISMATCH / HOST_ONLY）在播放页只做醒目提示，
+        // 不能把连接状态打成"已断开"（连接其实还在，只是被拦住了）。
+        const code = typeof e === 'object' && e ? String((e as any).code || '') : ''
+        const isVerifyErr = code === 'FILE_MISMATCH' || code === 'HOST_ONLY' || code === 'INVALID_VERIFY_MODE' ||
+          msg.includes('片源校验未通过') || msg.includes('只有房主')
+        if (isVerifyErr) {
+          setMismatchNotice(msg || '片源校验未通过，无法播放')
+          toast(msg || '片源校验未通过，无法播放', 'error')
+          return
+        }
+        setError(msg || '加入房间失败，请稍后重试')
         setConn('disconnected')
       }),
       EventsOn('room:reconnecting', () => setConn('reconnecting')),
@@ -533,12 +647,15 @@ export default function App() {
       }),
       EventsOn('player:loaded', (v: any) => {
         if (v?.path) setVideo({ path: v.path, name: v.name, size: v.size })
+        // Issue #16：换片后本地时长/位置归零，等新片的时间事件再刷新（避免显示上一部片的旧进度）
+        setDur(0)
+        setPos(0)
       }),
       EventsOn('player:paused', (p: boolean) => setPaused(Boolean(p))),
       EventsOn('player:exited', () => toast('播放器已退出', 'warn')),
     ]
     return () => offs.forEach((off) => off())
-  }, [roomInput, server, toast])
+  }, [roomInput, server, toast, applyRoomMeta, showSwitchNotice])
 
   // 轮询状态：进度显示不依赖事件推送，避免漏事件导致时间不动
   useEffect(() => {
@@ -553,10 +670,13 @@ export default function App() {
         if (s.conn) setConn(s.conn)
         if (s.room) setRoom(s.room)
         if (Array.isArray(s.members)) setMembers(s.members)
+        // Issue #18：房间级校验信息兜底同步（统一交给 applyRoomMeta，避免两处口径漂移）
+        applyRoomMeta(s)
+        if (typeof s.myName === 'string' && s.myName) setMyName(s.myName)
       } catch { /* 播放器尚未就绪 */ }
     }, 1000)
     return () => window.clearInterval(t)
-  }, [page, scrubbing])
+  }, [page, scrubbing, applyRoomMeta])
 
   // 进播放页时从 mpv 读一次真实音量，之后以本地状态为准
   useEffect(() => {
@@ -634,6 +754,12 @@ export default function App() {
     setError('')
     if (!video) { setError('请先选择一部本地视频'); return }
     if (!name.trim()) { setError('请填写昵称'); return }
+    // issue #17：自定义房间名选填；填了就必须合法（与服务端同一套规则，本地先拦一道）
+    const custom = normalizeRoomCode(customRoom)
+    if (custom) {
+      const msg = validateRoomCode(custom)
+      if (msg) { setError(msg); return }
+    }
     if (isLoopback(server)) {
       // 不阻断，但要让人知道：朋友连不上这台机器
       toast('服务器填的是本机回环地址，只有这台电脑能连', 'warn')
@@ -642,7 +768,7 @@ export default function App() {
     joinAttempt.current = ''
     try {
       await SaveConfig({ server, name, lastVideo: video.path } as any)
-      await CreateRoom(name.trim(), password)
+      await CreateRoom(custom, name.trim(), password)
     } catch (e: any) {
       setBusy(false)
       setError(String(e))
@@ -651,28 +777,101 @@ export default function App() {
 
   const doJoin = async () => {
     setError('')
-    if (!roomInput.trim()) { setError('请填写房间码'); return }
+    const code = normalizeRoomCode(roomInput)
+    if (!code) { setError('请填写房间名'); return }
+    const msg = validateRoomCode(code)
+    if (msg) { setError(msg); return }
     if (!video) { setError('请先选择一部本地视频'); return }
     if (!name.trim()) { setError('请填写昵称'); return }
     if (isLoopback(server)) {
       toast('服务器填的是本机回环地址，朋友连不上这台电脑', 'warn')
     }
     setBusy(true)
-    joinAttempt.current = roomInput.trim().toUpperCase()
+    joinAttempt.current = code
     try {
       await SaveConfig({ server, name, lastVideo: video.path } as any)
-      await JoinRoom(roomInput.trim(), name.trim(), password)
+      await JoinRoom(code, name.trim(), password)
     } catch (e: any) {
       setBusy(false)
       setError(String(e))
     }
   }
 
+  // issue #17：房间名输入框的通用处理 ——
+  // IME 合成期间（中文拼音还没上屏）原样保存原始文本并只做长度截断，绝不改写大小写/去字符，
+  // 否则合成会被打断、永远打不出汉字；合成结束后再过滤非法字符。
+  // 注意：React 的 onCompositionEnd 在末尾的 input 事件之前触发，用 justEnded 标记
+  // 吞掉紧随其后的那一次 input，避免对已合成的值重复过滤（那一下同样可能打断输入法）。
+  const onRoomCodeChange = (
+    raw: string,
+    st: { composing: boolean; justEnded: boolean },
+    set: (v: string) => void,
+  ) => {
+    if (st.composing) {
+      set(Array.from(raw).slice(0, MAX_ROOM_CODE_LEN + 2).join(''))
+      return
+    }
+    if (st.justEnded) {
+      st.justEnded = false
+      return
+    }
+    // 纯 ASCII 路径也顺手规范成大写（汉字不受影响），输入框显示的永远是大写。
+    set(filterRoomCodeChars(normalizeRoomCode(raw)))
+  }
+  const onRoomCodeCompositionStart = (st: { composing: boolean; justEnded: boolean }) => {
+    st.composing = true
+    st.justEnded = false
+  }
+  const onRoomCodeCompositionEnd = (
+    raw: string,
+    st: { composing: boolean; justEnded: boolean },
+    set: (v: string) => void,
+  ) => {
+    st.composing = false
+    st.justEnded = true
+    set(filterRoomCodeChars(normalizeRoomCode(raw)))
+  }
+
   const toggle = async () => {
+    // Issue #18：被片源校验拦截时，播放按钮显示为禁用态但仍然可点——
+    // 点击给出明确原因（toast），绝不向后端发 TogglePlay 起播请求。
+    if (playBlocked) {
+      const msg = blockReason || '片源校验未通过，无法播放'
+      setMismatchNotice(msg)
+      toast(msg, 'error')
+      return
+    }
     try {
       const p = await TogglePlay()
       setPaused(Boolean(p))
     } catch (e: any) { toast(String(e), 'error') }
+  }
+
+  // Issue #18：房主切换校验模式（strict / lenient），成功后以服务器广播的 members 为准
+  const changeVerifyMode = async (mode: string) => {
+    try {
+      await SetVerifyMode(mode)
+      LogMsg(`[verify] 请求切换校验模式 ${mode}`)
+    } catch (e: any) {
+      toast(String(e), 'error')
+    }
+  }
+
+  /**
+   * Issue #16 房内换片：不离开房间、不断开语音。
+   * Go 侧负责弹文件框、IPC loadfile、按决策发 switchVideo / fileInfo、并推送 player:loaded。
+   * 用户取消对话框时 Go 返回 nil，一切照旧。
+   */
+  const switchVideo = async () => {
+    setError('')
+    try {
+      await SwitchVideo()
+      setMismatchNotice('')
+      // 选片成功后横幅交给 members 广播里的 fileMatch 状态决定（见 switchBannerVisible）
+      LogMsg('[switch] 已请求房内换片（不断开语音）')
+    } catch (e: any) {
+      toast(String(e), 'error')
+    }
   }
 
   const doSeek = async (v: number) => {
@@ -799,6 +998,18 @@ export default function App() {
     setPaused(true)
     setCtrlVisible(true)
     setCursorHidden(false)
+    // Issue #18：房间级校验信息属于上一个房间，离房清空
+    setHost('')
+    setVerifyModeState('strict')
+    setRefFile('')
+    setRefDuration(0)
+    setRefHash('')
+    setMismatchNotice('')
+    // Issue #16：换片相关状态属于上一个房间，离房清空
+    setVideoEpoch(0)
+    setRefSwitcher('')
+    setSwitchNotice(null)
+    window.clearTimeout(switchNoticeTimer.current)
   }
 
   // 播放页键盘快捷键：空格播放/暂停，左右快进快退，上下调音量，
@@ -883,6 +1094,28 @@ export default function App() {
     return members.some((m) => m.duration && dur > 0 && Math.abs(m.duration - dur) > 2)
   }, [members, dur])
 
+  // Issue #18：房间级片源一致性状态（与服务端 refReadyForPlay、Go 侧 playBlockReason 同口径）。
+  // 判定逻辑统一在 verify.ts（node --test 直接覆盖），这里只做 React 状态适配。
+  const me = (myName || name).trim()
+  const verifyState = useMemo(
+    () => ({ host, verifyMode: (verifyMode === 'lenient' ? 'lenient' : 'strict') as VerifyMode, refFile, refDuration, refHash, members, myName: me, videoEpoch, refSwitcher }),
+    [host, verifyMode, refFile, refDuration, refHash, members, me, videoEpoch, refSwitcher],
+  )
+  const roomHasRef = refHash !== '' || refDuration > 0
+  const badMembers = useMemo(() => verifyBadMembers(verifyState), [verifyState])
+  const playBlocked = badMembers.length > 0
+  const selfMismatch = verifySelfMismatched(verifyState)
+  // Issue #16：自己是否在"等待重新选片"（换片后 pending / mismatch）→ 按钮文案随之变化
+  const switchWaiting = isSwitchWaiting(verifyState)
+  const switchLabel = switchActionLabel(verifyState)
+  const isSwitcher = refSwitcher !== '' && refSwitcher === me
+  // 换片通知横幅：自己已经重新选片对齐（ok）后就该自动消失
+  const switchBannerVisible = switchNotice !== null && switchWaiting
+  const modeLabel = verifyModeLabel(verifyState.verifyMode)
+  const isHost = verifyIsHost(verifyState)
+  const badSummary = badMembers.map((m) => `${m.name}（${memberMatch(m) === 'mismatch' ? '不一致' : '待校验'}）`).join('、')
+  const blockReason = verifyPlayBlockReason(verifyState)
+
   const noticeBar = (
     <div className="notices">
       {notices.map((n) => (
@@ -955,6 +1188,10 @@ export default function App() {
 
   if (page === 'create' || page === 'join') {
     const isJoin = page === 'join'
+    // issue #17：输入框里的「规范化后房间名」与它的校验结果（两者规则与服务端一致）
+    const roomValue = normalizeRoomCode(isJoin ? roomInput : customRoom)
+    const roomLen = roomCodeLength(roomValue)
+    const roomHint = roomValue ? validateRoomCode(roomValue) : null
     return (
       <div className="app">
         <TopBar onSettings={() => setPanel('settings')} onLogs={openLogs} />
@@ -964,16 +1201,45 @@ export default function App() {
           </button>
           <h2>{isJoin ? '加入房间' : '创建房间'}</h2>
 
-          {isJoin && (
+          {isJoin ? (
             <label className="field">
-              <span className="label">房间码 <em>*</em></span>
+              <span className="label">
+                房间名 <em>*</em>
+                <span className="dim room-count">{roomLen}/{MAX_ROOM_CODE_LEN}</span>
+              </span>
               <input
-                className="input code-input"
+                className={`input code-input ${roomHint ? 'input-warn' : ''}`}
                 value={roomInput}
-                placeholder="例如 6ZJ46H"
-                onChange={(e) => setRoomInput(e.target.value.toUpperCase().replace(/\s/g, ''))}
-                maxLength={8}
+                placeholder="输入朋友的房间名"
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => onRoomCodeChange(e.target.value, roomIme.current, setRoomInput)}
+                onCompositionStart={() => onRoomCodeCompositionStart(roomIme.current)}
+                onCompositionEnd={(e) => onRoomCodeCompositionEnd(e.currentTarget.value, roomIme.current, setRoomInput)}
               />
+              <span className={`room-hint ${roomHint ? 'room-hint-error' : ''}`}>
+                {roomHint || '中文、英文或数字，最多 6 个字符；英文不区分大小写'}
+              </span>
+            </label>
+          ) : (
+            <label className="field">
+              <span className="label">
+                自定义房间名（选填，留空自动生成）
+                <span className="dim room-count">{roomLen}/{MAX_ROOM_CODE_LEN}</span>
+              </span>
+              <input
+                className={`input code-input ${roomHint ? 'input-warn' : ''}`}
+                value={customRoom}
+                placeholder="留空则自动生成房间码"
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => onRoomCodeChange(e.target.value, customRoomIme.current, setCustomRoom)}
+                onCompositionStart={() => onRoomCodeCompositionStart(customRoomIme.current)}
+                onCompositionEnd={(e) => onRoomCodeCompositionEnd(e.currentTarget.value, customRoomIme.current, setCustomRoom)}
+              />
+              <span className={`room-hint ${roomHint ? 'room-hint-error' : ''}`}>
+                {roomHint || '中文、英文或数字，最多 6 个字符；留空则由服务器随机生成 6 位房间码'}
+              </span>
             </label>
           )}
 
@@ -1008,7 +1274,19 @@ export default function App() {
               onChange={(e) => setPassword(e.target.value)} maxLength={16} />
           </label>
 
-          {error && <div className="error-box"><IconAlert size={16} />{error}</div>}
+          {error && (
+            <div className="error-box">
+              <IconAlert size={16} />
+              <span className="error-text">{error}</span>
+              {conn === 'disconnected' && (
+                // 进房被服务器拒绝（房间已存在 / 房间不存在 / 房间名非法 / 密码错误…）：
+                // 给一个明确的「修改后重新进入」出口，而不是只能再点一次按钮硬试。
+                <button className="btn sm error-action" onClick={() => { setError(''); setConn('idle') }}>
+                  重新输入
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="form-actions">
             <button className="btn primary lg" disabled={busy} onClick={isJoin ? doJoin : doCreate}>
@@ -1046,6 +1324,94 @@ export default function App() {
 
         {osd && <div className="osd mono">{osd}</div>}
 
+        {/* Issue #18：片源校验未通过 —— 不可能被忽略的阻断横幅（参考片源 / 不一致成员 / 当前模式 / 解决指引） */}
+        {playBlocked && (
+          <div className="mismatch-banner" role="alert" data-verify="banner">
+            <div className="mismatch-icon"><IconAlert size={22} /></div>
+            <div className="mismatch-main">
+              <div className="mismatch-title">片源校验未通过，播放已暂停 / 已拦截</div>
+              <div className="mismatch-line">
+                房间参考片源：<b className="mono">{refFile || '（未命名）'}</b>
+                {refDuration > 0 && <span className="dim"> · {fmtTime(refDuration)}</span>}
+                <span className="mismatch-mode">当前模式：{modeLabel}</span>
+              </div>
+              <div className="mismatch-line">
+                不一致 / 待校验成员：
+                {badMembers.map((m) => (
+                  <span key={m.name} className={`mismatch-chip ${memberMatch(m)}`}>
+                    {m.name}（{memberMatch(m) === 'mismatch' ? '不一致' : '待校验'}）
+                    {m.file ? ` · ${m.file}` : ''}
+                  </span>
+                ))}
+              </div>
+              <div className="mismatch-hint">
+                {selfMismatch
+                  ? '你选择的视频与房间参考片源不一致：请重新选择与房主相同的视频，'
+                  : '有成员的视频与房间参考片源不一致：请让其重新选择与房主相同的视频，'}
+                {isHost
+                  ? '或点击右侧「切换为仅校验时长」。'
+                  : '或请房主切换为「仅校验时长」。'}
+              </div>
+              <div className="mismatch-actions">
+                {/* Issue #16：直接「选择匹配视频 / 切换视频」——Go 侧按决策只发 fileInfo 对齐或 switchVideo，
+                    绝不断开房间 / 语音 */}
+                <button className="btn sm primary" data-switch="banner"
+                  title="重新选择本地视频，不会离开房间，语音不断开"
+                  onClick={() => { void switchVideo() }}>
+                  <IconFilm size={14} /> {switchLabel}
+                </button>
+                {!selfMismatch && (
+                  <button className="icon-btn" title="重新选择本地视频"
+                    onClick={pickVideo}>
+                    <IconFilm size={16} />
+                  </button>
+                )}
+                {isHost && verifyMode !== 'lenient' && (
+                  <button className="btn sm primary" data-verify="banner-lenient"
+                    onClick={() => { void changeVerifyMode('lenient') }}>
+                    切换为仅校验时长
+                  </button>
+                )}
+                {isHost && verifyMode === 'lenient' && (
+                  <button className="btn sm" data-verify="banner-strict"
+                    onClick={() => { void changeVerifyMode('strict') }}>
+                    切回严格校验（哈希）
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+        {/* Issue #16：别人发起了房内换片——别人选好的新视频你本地不一定有，这里明确告知并引导选片（语音不断开） */}
+        {!playBlocked && switchBannerVisible && switchNotice && (
+          <div className="mismatch-banner soft switch-banner" role="alert" data-switch="notice">
+            <div className="mismatch-icon"><IconFilm size={22} /></div>
+            <div className="mismatch-main">
+              <div className="mismatch-title">房间切换了新视频</div>
+              <div className="mismatch-line">
+                <b>{switchNotice.operator}</b> 切换了新视频
+                {switchNotice.file ? <>「<b className="mono">{switchNotice.file}</b>」</> : ''}，请选择对应本地视频（语音保持不断开）
+              </div>
+              <div className="mismatch-actions">
+                <button className="btn sm primary" data-switch="notice-btn"
+                  onClick={() => { void switchVideo() }}>
+                  <IconFilm size={14} /> {switchLabel}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {!playBlocked && mismatchNotice && (
+          <div className="mismatch-banner soft" role="alert" data-verify="notice">
+            <div className="mismatch-icon"><IconAlert size={20} /></div>
+            <div className="mismatch-main">
+              <div className="mismatch-title">片源校验提示</div>
+              <div className="mismatch-line">{mismatchNotice}</div>
+            </div>
+            <button className="btn sm" onClick={() => setMismatchNotice('')}>知道了</button>
+          </div>
+        )}
+
         <div className="overlay top"
           onMouseEnter={() => setHoverUi(true)}
           onMouseLeave={() => setHoverUi(false)}>
@@ -1067,6 +1433,12 @@ export default function App() {
             <span className="dur-chip mono">{fmtTime(pos)} / {fmtTime(dur)}</span>
           </div>
           <div className="top-actions">
+            {/* Issue #16：房内换片（不断开房间与语音）——自己 ok / 是切换者时显示「切换视频」，
+                换片后自己 pending/mismatch 时显示「选择匹配视频」 */}
+            <button className="btn sm switch-btn" data-switch="header" title="在房间内换一部视频，不会离开房间，语音不断开"
+              onClick={() => { void switchVideo() }}>
+              <IconFilm size={14} /> {switchLabel}
+            </button>
             {/* issue #9：播放期间一键置顶（状态落盘，重启沿用） */}
             <button className={`icon-btn ${alwaysOnTop ? 'on' : ''}`}
               data-window="always-on-top"
@@ -1075,11 +1447,11 @@ export default function App() {
               onClick={() => { void toggleAlwaysOnTop(!alwaysOnTop) }}>
               <IconPin size={18} />
             </button>
-            <button className={`icon-btn ${otherDur ? 'has-warn' : ''}`}
-              title={otherDur ? '有成员片源时长不一致' : '成员'}
+            <button className={`icon-btn ${otherDur || playBlocked ? 'has-warn' : ''}`}
+              title={playBlocked ? '片源校验未通过（有成员视频不一致）' : otherDur ? '有成员片源时长不一致' : '成员'}
               onClick={() => setPanel(showPanel ? null : 'members')}>
               <IconUsers size={18} />
-              {otherDur && <i className="warn-dot" />}
+              {(otherDur || playBlocked) && <i className="warn-dot" />}
             </button>
             {/* 播放中也要能开设置（ducking 开关 / 设备下拉在这里才可达）：
                 只切面板，不暂停、不离房、不断语音 */}
@@ -1102,22 +1474,71 @@ export default function App() {
             </div>
             <div className="members-body">
               {members.length === 0 && <div className="empty">还没有成员信息</div>}
-              {members.map((m) => (
-                <div className="member" key={m.name}>
-                  <div className="member-row">
-                    <span className={`dot ${stateDot(m.state)}`} />
-                    <span className="member-name">{m.name}</span>
+              {members.map((m) => {
+                const mm = memberMatch(m)
+                const hostRow = isHostMember(m, host)
+                return (
+                  <div className={`member ${roomHasRef ? `match-${mm}` : ''}`} key={m.name}>
+                    <div className="member-row">
+                      <span className={`dot ${stateDot(m.state)}`} />
+                      <span className="member-name">{m.name}</span>
+                      {hostRow && <span className="host-badge" data-verify="host-badge">房主</span>}
+                      {roomHasRef && (
+                        <span className={`match-badge ${mm}`} data-verify="match-badge" title={
+                          mm === 'ok' ? '与房间参考片源一致' : mm === 'mismatch' ? '与房间参考片源不一致' : '片源尚未校验/未上报'
+                        }>
+                          {mm === 'ok' ? '✓ 一致' : mm === 'mismatch' ? '✗ 不一致' : '… 待校验'}
+                        </span>
+                      )}
+                    </div>
+                    {m.file && (
+                      <div className="member-file" title={m.file}>
+                        <IconFilm size={12} /> {m.file}
+                      </div>
+                    )}
+                    <div className="member-meta">
+                      {stateCn(m.state)}{m.duration ? ` · ${fmtTime(m.duration)}` : ''}
+                      {m.size ? ` · ${fmtSize(m.size)}` : ''}
+                    </div>
+                    {m.duration && dur > 0 && Math.abs(m.duration - dur) > 2 && (
+                      <div className="member-warn"><IconAlert size={13} /> 时长与你不一致</div>
+                    )}
                   </div>
-                  <div className="member-meta">
-                    {stateCn(m.state)}{m.duration ? ` · ${fmtTime(m.duration)}` : ''}
-                  </div>
-                  {m.duration && dur > 0 && Math.abs(m.duration - dur) > 2 && (
-                    <div className="member-warn"><IconAlert size={13} /> 时长与你不一致</div>
-                  )}
-                </div>
-              ))}
+                )
+              })}
             </div>
-            {otherDur && <div className="members-tip">有成员片源时长不一致，可能越看越歪</div>}
+            {/* Issue #18：房主切换校验模式（严格校验（哈希） / 仅校验时长） */}
+            {isHost && (
+              <div className="verify-mode" data-verify="mode-switch">
+                <div className="verify-mode-head">
+                  <span>片源校验模式</span>
+                  <span className="dim small">仅房主可修改</span>
+                </div>
+                <div className="verify-mode-switch">
+                  <button
+                    className={`verify-opt ${verifyMode === 'strict' ? 'on' : ''}`}
+                    data-verify="mode-strict"
+                    title="严格校验：比对视频 Quick Hash（更安全）"
+                    onClick={() => { if (verifyMode !== 'strict') void changeVerifyMode('strict') }}>
+                    严格校验（哈希）
+                  </button>
+                  <button
+                    className={`verify-opt ${verifyMode === 'lenient' ? 'on' : ''}`}
+                    data-verify="mode-lenient"
+                    title="仅校验时长：时长相差 2 秒内视为一致（不比对哈希）"
+                    onClick={() => { if (verifyMode !== 'lenient') void changeVerifyMode('lenient') }}>
+                    仅校验时长
+                  </button>
+                </div>
+                {verifyMode === 'strict' && (
+                  <div className="verify-mode-hint">严格校验会比对视频哈希；不同片源无法一起播放。切到「仅校验时长」可放宽。</div>
+                )}
+              </div>
+            )}
+            {playBlocked && (
+              <div className="members-tip danger">片源校验未通过：{badSummary}，播放已拦截</div>
+            )}
+            {!playBlocked && otherDur && <div className="members-tip">有成员片源时长不一致，可能越看越歪</div>}
 
             {/* 语音区：§5.4 成员面板「列表 → 语音 → 服务器」；不可用时整段不占位。
                 issue #6：「语音开关」与「语音通话音量」已合并成同一个控件（VoiceCallControl），
@@ -1158,7 +1579,10 @@ export default function App() {
             </div>
           )}
           <div className="ctrlbar">
-            <button className="play-btn" onClick={toggle} title={paused ? '播放' : '暂停'}>
+            <button className={`play-btn ${playBlocked && paused ? 'blocked' : ''}`}
+              data-verify="play-btn"
+              onClick={toggle}
+              title={playBlocked && paused ? '片源校验未通过，无法播放（点击查看原因）' : paused ? '播放' : '暂停'}>
               {paused ? <IconPlay size={20} /> : <IconPause size={20} />}
             </button>
             {/* §5.4 第 2/3 位：−10s / +10s。走 nudgeSeek，沿用"连按累积 + 260ms 防抖 + 上报 seek"的既有语义 */}

@@ -273,30 +273,31 @@
                         android:textSize="13sp" />
                 </LinearLayout>
 
+                <!-- Issue #17：创建 / 加入两个 Tab 都显示房间名输入；文案（label/hint）由 MainActivity 按模式切换。 -->
                 <LinearLayout
                     android:id="@+id/roomFields"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:visibility="gone">
+                    android:orientation="vertical">
 
                     <TextView
+                        android:id="@+id/tvRoomLabel"
                         style="@style/Text.Sync.Label"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="16dp"
-                        android:text="@string/label_room_code" />
+                        android:text="@string/label_room_create" />
 
+                    <!-- inputType=text（不用 textCapCharacters）：否则中文输入法会被强制大写/联想干扰 -->
                     <EditText
                         android:id="@+id/etRoom"
                         style="@style/Widget.Sync.EditText"
                         android:layout_width="match_parent"
                         android:layout_height="50dp"
                         android:layout_marginTop="6dp"
-                        android:hint="@string/hint_room_code"
+                        android:hint="@string/hint_room_create"
                         android:importantForAutofill="no"
-                        android:inputType="textCapCharacters"
-                        android:maxLength="6" />
+                        android:inputType="text" />
                 </LinearLayout>
 
                 <TextView
@@ -654,6 +655,51 @@
                         android:orientation="vertical"
                         android:visibility="gone" />
 
+                    <!-- Issue #18：片源校验模式切换（仅房主可操作；非房主置灰） -->
+                    <LinearLayout
+                        android:id="@+id/panelVerifyModeRow"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/verify_mode_title"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/panelBtnVerifyStrict"
+                            android:layout_width="0dp"
+                            android:layout_height="34dp"
+                            android:layout_marginStart="10dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_segment_selected"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="@string/verify_mode_strict"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/panelBtnVerifyLenient"
+                            android:layout_width="0dp"
+                            android:layout_height="34dp"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_segment_unselected"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="@string/verify_mode_lenient"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
                     <TextView
                         android:id="@+id/fileWarningText"
                         android:layout_width="match_parent"
@@ -673,6 +719,15 @@
                     android:layout_height="50dp"
                     android:layout_marginTop="14dp"
                     android:text="全屏观看" />
+
+                <!-- Issue #16：房内换片（不离开房间、不断开语音）。竖屏/平板右栏入口，全屏用控制条顶栏入口。 -->
+                <Button
+                    android:id="@+id/btnPanelSwitchVideo"
+                    style="@style/Widget.Sync.Button.Secondary"
+                    android:layout_width="match_parent"
+                    android:layout_height="48dp"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/action_switch_video" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -806,10 +861,55 @@
                         app:tint="@color/text_primary" />
                 </LinearLayout>
 
+                <!-- Issue #18：片源校验模式切换（仅房主可操作；非房主置灰） -->
+                <LinearLayout
+                    android:id="@+id/drawerVerifyModeRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/verify_mode_title"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/drawerBtnVerifyStrict"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="10dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_segment_selected"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="@string/verify_mode_strict"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/drawerBtnVerifyLenient"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_segment_unselected"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="@string/verify_mode_lenient"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
                 <ScrollView
                     android:layout_width="match_parent"
                     android:layout_height="0dp"
-                    android:layout_marginTop="18dp"
+                    android:layout_marginTop="14dp"
                     android:layout_weight="1"
                     android:overScrollMode="never">
 
@@ -838,6 +938,20 @@
                     android:text="@string/action_export_diagnostics"
                     android:textColor="@color/brand_light"
                     android:textSize="12sp" />
+
+                <!-- Issue #16：房内换片（不离开房间、不断开语音） -->
+                <TextView
+                    android:id="@+id/btnDrawerSwitchVideo"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="4dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:text="@string/action_switch_video"
+                    android:textColor="@color/brand_light"
+                    android:textSize="13sp" />
             </LinearLayout>
         </FrameLayout>
 

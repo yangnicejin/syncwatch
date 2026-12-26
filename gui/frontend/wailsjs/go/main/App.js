@@ -14,8 +14,8 @@ export function CopyText(arg1) {
   return window['go']['main']['App']['CopyText'](arg1);
 }
 
-export function CreateRoom(arg1, arg2) {
-  return window['go']['main']['App']['CreateRoom'](arg1, arg2);
+export function CreateRoom(arg1, arg2, arg3) {
+  return window['go']['main']['App']['CreateRoom'](arg1, arg2, arg3);
 }
 
 export function DebugIntent() {
@@ -78,6 +78,10 @@ export function SetRate(arg1) {
   return window['go']['main']['App']['SetRate'](arg1);
 }
 
+export function SetVerifyMode(arg1) {
+  return window['go']['main']['App']['SetVerifyMode'](arg1);
+}
+
 export function SetVideoRect(arg1, arg2, arg3, arg4, arg5, arg6) {
   return window['go']['main']['App']['SetVideoRect'](arg1, arg2, arg3, arg4, arg5, arg6);
 }
@@ -96,6 +100,10 @@ export function ShowVideoHost(arg1) {
 
 export function StopVideo() {
   return window['go']['main']['App']['StopVideo']();
+}
+
+export function SwitchVideo() {
+  return window['go']['main']['App']['SwitchVideo']();
 }
 
 export function ToggleFullscreen() {

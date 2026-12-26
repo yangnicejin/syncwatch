@@ -16,28 +16,60 @@ import (
 )
 
 type Msg struct {
-	Type       string  `json:"type"`
-	Room       string  `json:"room,omitempty"`
-	Password   string  `json:"password,omitempty"`
-	Name       string  `json:"name,omitempty"`
-	Position   float64 `json:"position,omitempty"`
-	Rate       float64 `json:"rate,omitempty"`
-	State      string  `json:"state,omitempty"`
-	Operator   string  `json:"operator,omitempty"`
-	Error      string  `json:"error,omitempty"`
-	Created    bool    `json:"created,omitempty"`
-	VoiceUrl   string  `json:"voiceUrl,omitempty"`
-	VoiceToken string  `json:"voiceToken,omitempty"`
-	Members    []struct {
-		Name  string `json:"name"`
-		State string `json:"state"`
+	Type string `json:"type"`
+	Room string `json:"room,omitempty"`
+	// Action 仅 join 使用：create / join / 空（旧客户端兼容），见 docs/02-同步协议.md 4.1
+	Action   string  `json:"action,omitempty"`
+	Password string  `json:"password,omitempty"`
+	Name     string  `json:"name,omitempty"`
+	Position float64 `json:"position,omitempty"`
+	Rate     float64 `json:"rate,omitempty"`
+	State    string  `json:"state,omitempty"`
+	Operator string  `json:"operator,omitempty"`
+	AnchorMs int64   `json:"anchorMs,omitempty"`
+	Error    string  `json:"error,omitempty"`
+	File     string  `json:"file,omitempty"`
+	Size     int64   `json:"size,omitempty"`
+	Duration float64 `json:"duration,omitempty"`
+	// FileHash 片源 Quick Hash（64 位小写十六进制），见 docs/02-同步协议.md
+	FileHash string `json:"fileHash,omitempty"`
+	// VerifyMode 校验模式：strict（默认）/ lenient
+	VerifyMode string `json:"verifyMode,omitempty"`
+	// Host 房主昵称
+	Host string `json:"host,omitempty"`
+	// 房间参考片源（房主首次上报的片源）
+	RefFile     string  `json:"refFile,omitempty"`
+	RefSize     int64   `json:"refSize,omitempty"`
+	RefDuration float64 `json:"refDuration,omitempty"`
+	RefHash     string  `json:"refHash,omitempty"`
+	// Code 机器可读错误码（如 FILE_MISMATCH、HOST_ONLY）
+	Code    string `json:"code,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Created bool   `json:"created,omitempty"`
+	// VideoEpoch 房间片源世代（Issue #16）：新房间为 1，每次 switchVideo 递增
+	VideoEpoch int `json:"videoEpoch,omitempty"`
+	// RefSwitcher 最近一次设置/切换参考片源的成员昵称
+	RefSwitcher string `json:"refSwitcher,omitempty"`
+	VoiceUrl    string `json:"voiceUrl,omitempty"`
+	VoiceToken  string `json:"voiceToken,omitempty"`
+	Members     []struct {
+		Name       string  `json:"name"`
+		State      string  `json:"state"`
+		File       string  `json:"file,omitempty"`
+		Duration   float64 `json:"duration,omitempty"`
+		Size       int64   `json:"size,omitempty"`
+		FileHash   string  `json:"fileHash,omitempty"`
+		FileMatch  string  `json:"fileMatch,omitempty"`
+		VideoEpoch int     `json:"videoEpoch,omitempty"`
+		IsHost     bool    `json:"isHost,omitempty"`
 	} `json:"members,omitempty"`
 }
 
 var (
 	role         = flag.String("role", "b", "a=创建者等待, b=加入者发指令")
 	addr         = flag.String("addr", "127.0.0.1:8995", "服务器")
-	room         = flag.String("room", "TEST01", "房间码")
+	room         = flag.String("room", "TEST01", "房间名/房间码（1~6 个字符，中文/英文/数字，英文转大写）")
+	action       = flag.String("action", "", "join 的 action：create=创建房间 / join=加入已存在房间 / 空=旧语义")
 	nameFlag     = flag.String("name", "", "昵称（默认按 role 取 A/B）")
 	verifySecret = flag.String("verify-secret", "", "仅本地校验 voiceToken 的 HS256 签名；不打印该值")
 )
@@ -58,7 +90,7 @@ func main() {
 	if *nameFlag != "" {
 		name = *nameFlag
 	}
-	join, _ := json.Marshal(Msg{Type: "join", Room: *room, Name: name, Password: ""})
+	join, _ := json.Marshal(Msg{Type: "join", Action: *action, Room: *room, Name: name, Password: ""})
 	c.WriteMessage(websocket.TextMessage, join)
 
 	if *role == "b" {
@@ -86,8 +118,9 @@ func main() {
 		}
 		var m Msg
 		json.Unmarshal(data, &m)
-		log.Printf("A 收到: %s (state=%s pos=%.1f operator=%s members=%d created=%v err=%s) %s",
-			m.Type, m.State, m.Position, m.Operator, len(m.Members), m.Created, m.Error,
+		log.Printf("A 收到: %s (room=%s state=%s pos=%.1f operator=%s host=%s verifyMode=%s members=%d created=%v code=%s err=%s reason=%s file=%s videoEpoch=%d refSwitcher=%s) %s",
+			m.Type, m.Room, m.State, m.Position, m.Operator, m.Host, m.VerifyMode, len(m.Members), m.Created, m.Code, m.Error,
+			m.Reason, m.File, m.VideoEpoch, m.RefSwitcher,
 			voiceSummary(m.VoiceUrl, m.VoiceToken, *verifySecret))
 	}
 }

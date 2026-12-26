@@ -9,6 +9,11 @@
     <string name="hint_nickname">例如：小明</string>
     <string name="label_room_code">房间码</string>
     <string name="hint_room_code">输入朋友发来的 6 位房间码</string>
+    <!-- Issue #17：自定义房间名（<= 6 个字符，中/英/数字），创建与加入两个模式各自文案 -->
+    <string name="label_room_create">自定义房间名（选填）</string>
+    <string name="hint_room_create">选填，留空自动生成；最多 6 个字符，支持中文/英文/数字</string>
+    <string name="label_room_join">房间名</string>
+    <string name="hint_room_join">输入朋友发来的房间名；最多 6 个字符，支持中文/英文/数字</string>
     <string name="label_video">本地视频</string>
     <string name="pick_video">选择视频</string>
     <string name="pick_video_hint">需与好友使用同一片源</string>
@@ -34,4 +39,29 @@
     <!-- issue #11：音量弹层里的「视频音量」（ExoPlayer.volume 0–100%） -->
     <string name="video_volume_label">视频音量</string>
     <string name="video_volume_default">视频音量 100%</string>
+
+    <!-- Issue #18：片源一致性校验 -->
+    <string name="verify_mode_strict">严格校验（哈希）</string>
+    <string name="verify_mode_lenient">仅校验时长</string>
+    <string name="verify_mode_strict_short">严格校验</string>
+    <string name="verify_mode_lenient_short">仅校验时长</string>
+    <string name="verify_mode_title">片源校验模式</string>
+    <string name="verify_mode_host_only_hint">仅房主可修改校验模式</string>
+    <string name="verify_host_badge">房主</string>
+    <string name="verify_self_suffix">（你）</string>
+    <string name="verify_match_ok">✓ 一致</string>
+    <string name="verify_match_mismatch">✗ 不一致</string>
+    <string name="verify_match_pending">… 待校验</string>
+    <string name="file_mismatch_banner_title">片源不一致，已暂停播放</string>
+    <string name="file_mismatch_banner_action">更换片源</string>
+
+    <!-- Issue #16：房内换片（不离开房间、不断开语音） -->
+    <string name="action_switch_video">切换视频</string>
+    <string name="switch_video_switched_title">视频已切换</string>
+    <string name="file_mismatch_banner_pick_match">选择匹配视频</string>
+    <!-- %1$s=发起切换的成员昵称，%2$s=新参考文件名 -->
+    <string name="file_switched_banner_format">%1$s 切换了新视频「%2$s」，请选择对应视频（语音保持不断开）</string>
+    <string name="file_switched_banner_fallback">房间切换了新视频「%1$s」，请选择对应视频（语音保持不断开）</string>
+    <string name="notice_video_switched_in_room">已切换视频「%1$s」，房间已重置到 00:00 并暂停（语音不断开）</string>
+    <string name="notice_video_switched_aligned">已切换为房间当前视频「%1$s」，等待校验通过</string>
 </resources>

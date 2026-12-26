@@ -320,6 +320,24 @@ func (p *Player) getBool(prop string) (bool, bool) {
 func (p *Player) Play() error  { return p.command("set_property", "pause", false) }
 func (p *Player) Pause() error { return p.command("set_property", "pause", true) }
 
+// LoadFile 在**不重启 mpv** 的前提下换片（Issue #16 房内换片）：
+// 发 ["loadfile", path, "replace"] 让 mpv 在同一个嵌入窗口里把媒体换成新文件（replace 是默认
+// 播放列表模式，旧文件被替换而不是追加，不会残留旧音轨），紧接着 SetPause(true) 把新片定格在 0 秒。
+// 重启 mpv 会闪一下黑屏、丢掉 --wid 窗口句柄；走 IPC loadfile 则画面/FPS/音量/速度全部沿用。
+// 播放器未就绪时返回错误，由调用方退回「干净地重起 mpv」。
+func (p *Player) LoadFile(path string) error {
+	if p == nil || p.conn == nil {
+		return fmt.Errorf("播放器未就绪")
+	}
+	if err := p.command("loadfile", path, "replace"); err != nil {
+		return err
+	}
+	if err := p.Pause(); err != nil {
+		return err
+	}
+	return nil
+}
+
 // IsPaused 问 mpv 真实暂停状态（界面点击播放/暂停时以此为准）。
 func (p *Player) IsPaused() (bool, bool) { return p.getBool("pause") }
 
